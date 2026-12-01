@@ -220,6 +220,30 @@ func TestFirefoxHelloIsFirefox156(t *testing.T) {
 	}
 }
 
+func TestFirefoxGREASEECHKeyIsRandomBytes(t *testing.T) {
+	seen := map[string]bool{}
+	var highBit, lowBit bool
+	for i := 0; i < 64; i++ {
+		ech := builtHello(t, "firefox", (*UConn).BuildHandshakeState).extension(t, 0xfe0d)
+		if len(ech) < 8+32 || binary.BigEndian.Uint16(ech[6:8]) != 32 {
+			t.Fatalf("GREASE ECH %x", ech)
+		}
+		key := ech[8 : 8+32]
+		if seen[string(key)] {
+			t.Fatalf("GREASE ECH key %x repeats", key)
+		}
+		seen[string(key)] = true
+		if key[31]&0x80 != 0 {
+			highBit = true
+		} else {
+			lowBit = true
+		}
+	}
+	if !highBit || !lowBit {
+		t.Fatalf("top bit of the last GREASE ECH key byte: set %v, clear %v", highBit, lowBit)
+	}
+}
+
 var updatedHellos = []string{"chrome", "firefox"}
 
 func TestOnlyTheListedHellosAreUpdated(t *testing.T) {
