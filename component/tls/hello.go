@@ -1,6 +1,7 @@
 package tls
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"net"
 
@@ -96,6 +97,10 @@ func updateFirefox156(spec *utls.ClientHelloSpec) {
 			extensions = append(extensions, &utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}})
 		case *utls.GREASEEncryptedClientHelloExtension:
 			ext.CandidatePayloadLens = []uint16{224}
+			key := make([]byte, 32)
+			if _, err := rand.Read(key); err == nil {
+				ext.EncapsulatedKey = key
+			}
 		}
 	}
 	spec.Extensions = extensions
