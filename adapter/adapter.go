@@ -274,6 +274,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	_ = resp.Body.Close()
 
+	// The delay is the first answer's; a second answer replaces it only when
+	// it comes, a second request that fails or times out leaves it as it is.
+	delay := time.Since(start)
+
 	if unifiedDelay {
 		second := time.Now()
 		var ignoredErr error
@@ -282,7 +286,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		if ignoredErr == nil {
 			resp = secondResp
 			_ = resp.Body.Close()
-			start = second
+			delay = time.Since(second)
 		} else {
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
@@ -298,7 +302,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	if !satisfied {
 		stage = C.ProbeStageStatus
 	}
-	t = uint16(time.Since(start) / time.Millisecond)
+	t = uint16(delay / time.Millisecond)
 	if t == 0 {
 		// a zero delay means a failed test to callers, so report a test
 		// that completed in under a millisecond as 1 ms
