@@ -264,7 +264,7 @@ func TestUpdatedHelloSurvivesTheRebuilds(t *testing.T) {
 			t.Fatalf("%s: supported groups %04x", name, groups)
 		}
 
-		websocket := builtHello(t, name, BuildWebsocketHandshakeState)
+		websocket := builtHello(t, name, websocketHello)
 		if alpn := websocket.extension(t, 0x0010); string(alpn) != "\x00\x09\x08http/1.1" {
 			t.Fatalf("%s: ALPN %q", name, alpn)
 		}
@@ -301,3 +301,5 @@ func TestAHelloThatCannotBeUpdatedStaysTheOneItStartedFrom(t *testing.T) {
 	slices.Sort(want)
 	assertUint16s(t, "extensions", ids, want)
 }
+
+func websocketHello(u *UConn) error { return BuildWebsocketHandshakeState(u, &Config{}) }
