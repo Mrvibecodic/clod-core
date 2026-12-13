@@ -57,7 +57,7 @@ func dialFactory(t *testing.T, d *dialCounter, target func(n int64) string, dela
 				return nil, err
 			}
 			return tc, nil
-		}, nil, nil, 0)
+		}, nil, nil, 0, 0)
 	})
 	return func() http.RoundTripper {
 		rt := mk()
@@ -319,7 +319,7 @@ func TestCoalesceDialsSlowAliveHandshake(t *testing.T) {
 					return nil, err
 				}
 				return tc, nil
-			}, nil, nil, 0)
+			}, nil, nil, 0, 0)
 		})
 		rt := mk()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -870,7 +870,7 @@ func TestCoalesceDialsSlowLookupOneConn(t *testing.T) {
 				return nil, err
 			}
 			return tc, nil
-		}, nil, nil, 0)
+		}, nil, nil, 0, 0)
 	})()
 	t.Cleanup(func() { httputils.CloseTransport(rt) })
 	if failed, _ := burst(rt, 8, 5*time.Second); failed != 0 {

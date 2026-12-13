@@ -102,7 +102,7 @@ func TestUpdatedHelloCompletesHandshakes(t *testing.T) {
 	}{
 		{"as is", (*UConn).BuildHandshakeState, "h2"},
 		{"without the hybrid key share", BuildRemovedX25519MLKEM768HandshakeState, "h2"},
-		{"websocket", BuildWebsocketHandshakeState, "http/1.1"},
+		{"websocket", websocketHello, "http/1.1"},
 	}
 	servers := []struct {
 		name   string
