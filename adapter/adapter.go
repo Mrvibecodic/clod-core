@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -21,6 +22,40 @@ import (
 )
 
 var UnifiedDelay = atomic.NewBool(false)
+
+var urlTestGet = atomic.NewBool(false)
+
+// ParseURLTestMethod returns the HTTP method of delay tests that url-test-method
+// names: HEAD, the default, or GET, in any letter case. ok is false for anything
+// else, which is HEAD.
+func ParseURLTestMethod(method string) (_ string, ok bool) {
+	switch m := strings.ToUpper(strings.TrimSpace(method)); m {
+	case "", http.MethodHead:
+		return http.MethodHead, true
+	case http.MethodGet:
+		return http.MethodGet, true
+	default:
+		return http.MethodHead, false
+	}
+}
+
+// SetURLTestMethod sets the HTTP method of delay tests, as ParseURLTestMethod reads it.
+func SetURLTestMethod(method string) {
+	m, _ := ParseURLTestMethod(method)
+	urlTestGet.Store(m == http.MethodGet)
+}
+
+// URLTestMethod is the HTTP method of delay tests.
+func URLTestMethod() string {
+	if urlTestGet.Load() {
+		return http.MethodGet
+	}
+	return http.MethodHead
+}
+
+// probeBodyLimit is how much of the body of a first answer is read so that the
+// connection can carry the second request of unified-delay.
+const probeBodyLimit = 64 << 10
 
 const (
 	defaultHistoriesNum = 10
@@ -239,7 +274,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		_ = instance.Close()
 	}()
 
-	req, err := http.NewRequest(http.MethodHead, url, nil)
+	req, err := http.NewRequest(URLTestMethod(), url, nil)
 	if err != nil {
 		return
 	}
@@ -260,6 +295,8 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       tlsConfig,
+		// probeBodyLimit counts the bytes that come over the connection
+		DisableCompression: true,
 	}
 
 	client := http.Client{
@@ -278,21 +315,31 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		return
 	}
 
-	_ = resp.Body.Close()
-
 	// The delay is the first answer's; a second answer replaces it only when
 	// it comes, a second request that fails or times out leaves it as it is.
 	delay := time.Since(start)
 
-	if unifiedDelay {
+	// The second request goes on this connection, which comes back only
+	// after the body of the first answer is read to its end.
+	reusable := true
+	if unifiedDelay && req.Method == http.MethodGet {
+		reusable = resp.ContentLength <= probeBodyLimit
+		if reusable {
+			n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyLimit+1))
+			reusable = readErr == nil && n <= probeBodyLimit
+		}
+	}
+	_ = resp.Body.Close()
+
+	if unifiedDelay && reusable {
 		second := time.Now()
 		var ignoredErr error
 		var secondResp *http.Response
 		secondResp, ignoredErr = client.Do(req)
 		if ignoredErr == nil {
 			resp = secondResp
-			_ = resp.Body.Close()
 			delay = time.Since(second)
+			_ = resp.Body.Close()
 		} else {
 			if strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)

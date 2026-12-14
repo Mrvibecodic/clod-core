@@ -49,6 +49,7 @@ type General struct {
 	Inbound
 	Mode              T.TunnelMode            `json:"mode"`
 	UnifiedDelay      bool                    `json:"unified-delay"`
+	TestMethod        string                  `json:"url-test-method"`
 	LogLevel          log.LogLevel            `json:"log-level"`
 	IPv6              bool                    `json:"ipv6"`
 	Interface         string                  `json:"interface-name"`
@@ -421,6 +422,7 @@ type RawConfig struct {
 	BindAddress                   string                  `yaml:"bind-address" json:"bind-address"`
 	Mode                          T.TunnelMode            `yaml:"mode" json:"mode"`
 	UnifiedDelay                  bool                    `yaml:"unified-delay" json:"unified-delay"`
+	URLTestMethod                 string                  `yaml:"url-test-method" json:"url-test-method"`
 	LogLevel                      log.LogLevel            `yaml:"log-level" json:"log-level"`
 	IPv6                          bool                    `yaml:"ipv6" json:"ipv6"`
 	ExternalController            string                  `yaml:"external-controller" json:"external-controller"`
@@ -764,6 +766,10 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
+	testMethod, ok := adapter.ParseURLTestMethod(cfg.URLTestMethod)
+	if !ok {
+		log.Warnln("url-test-method: unknown method `%s`, delay tests send HEAD", cfg.URLTestMethod)
+	}
 	return &General{
 		Inbound: Inbound{
 			Port:              cfg.Port,
@@ -782,6 +788,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 			InboundMPTCP:      cfg.InboundMPTCP,
 		},
 		UnifiedDelay: cfg.UnifiedDelay,
+		TestMethod:   testMethod,
 		Mode:         cfg.Mode,
 		LogLevel:     cfg.LogLevel,
 		IPv6:         cfg.IPv6,
