@@ -15,6 +15,7 @@ const (
 	ProbeStageDial    = "подключение к узлу"
 	ProbeStageRequest = "запрос через узел"
 	ProbeStageStatus  = "код ответа"
+	ProbeStageBody    = "тело ответа"
 	ProbeStageStuck   = "соединение не закрылось в срок"
 )
 
@@ -80,4 +81,16 @@ func WithHeldProbe(ctx context.Context) (context.Context, *ProbeResult) {
 func HeldProbe(ctx context.Context) *ProbeResult {
 	held, _ := ctx.Value(heldProbeKey{}).(*ProbeResult)
 	return held
+}
+
+type probeBodyKey struct{}
+
+// WithProbeBody makes a GET probe through Proxy.URLTest read the body of its
+// answer to the end: a body that does not come whole fails the probe.
+func WithProbeBody(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeBodyKey{}, struct{}{})
+}
+
+func ProbeBody(ctx context.Context) bool {
+	return ctx.Value(probeBodyKey{}) != nil
 }

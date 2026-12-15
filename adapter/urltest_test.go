@@ -13,6 +13,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/utils"
+	C "github.com/metacubex/mihomo/constant"
 )
 
 // unifiedDelayServer answers the first request on a connection with first and
@@ -499,5 +500,103 @@ func TestParseURLTestConfig(t *testing.T) {
 		if got != tc.want || len(problems) != tc.problems {
 			t.Fatalf("%q %q %q: %+v %q, а не %+v и %d замечаний", tc.method, tc.address, tc.status, got, problems, tc.want, tc.problems)
 		}
+	}
+}
+
+// cutBodyServer answers with the headers and cut bytes of the body, then
+// sends nothing more, as a path that cuts traffic after the first kilobytes.
+func cutBodyServer(t *testing.T, cut int) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(cut+64<<10))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, cut))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func probeOnce(t *testing.T, proxy C.Proxy, ctx context.Context, url string) *C.ProbeResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ctx, held := C.WithHeldProbe(ctx)
+	_, _ = proxy.URLTest(ctx, url, nil)
+	return held
+}
+
+// A GET probe of a round reads the body to its end: a body cut on its way
+// fails the probe, a whole one passes it.
+func TestAGetOfARoundReadsTheWholeBody(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	round := C.WithProbeBody(context.Background())
+	proxy := NewProxy(outbound.NewDirect())
+
+	if held := probeOnce(t, proxy, round, cutBodyServer(t, 16<<10)); held.OK() || held.Stage != C.ProbeStageBody {
+		t.Fatalf("обрезанное тело: %s", held)
+	}
+	whole := httptest.NewServer(bodyOf(64 << 10))
+	t.Cleanup(whole.Close)
+	if held := probeOnce(t, proxy, round, whole.URL); !held.OK() {
+		t.Fatalf("целое тело: %s", held)
+	}
+}
+
+// Between rounds a GET probe of a live node stops at the headers.
+func TestAGetBetweenRoundsOfALiveNodeStopsAtTheHeaders(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	proxy := NewProxy(outbound.NewDirect())
+	if held := probeOnce(t, proxy, context.Background(), cutBodyServer(t, 16<<10)); !held.OK() {
+		t.Fatalf("живой узел вне проверки: %s", held)
+	}
+}
+
+// A body longer than probeBodyMax counts as come whole once that much came.
+func TestAGetOfARoundStopsAtProbeBodyMax(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	proxy := NewProxy(outbound.NewDirect())
+	round := C.WithProbeBody(context.Background())
+	if held := probeOnce(t, proxy, round, cutBodyServer(t, probeBodyMax+1)); !held.OK() {
+		t.Fatalf("тело длиннее предела: %s", held)
+	}
+}
+
+// A HEAD probe of a round is as before: no body to read.
+func TestAHeadOfARoundIsAsBefore(t *testing.T) {
+	unifiedDelayOn(t)
+	var later atomic.Int32
+	url := unifiedDelayServer(t,
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000000")
+			w.WriteHeader(http.StatusOK)
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			later.Add(1)
+			noContent(w, r)
+		})
+	proxy := NewProxy(outbound.NewDirect())
+	if held := probeOnce(t, proxy, C.WithProbeBody(context.Background()), url); !held.OK() || later.Load() != 1 {
+		t.Fatalf("HEAD в проверке: %s, второй запрос %d раз", held, later.Load())
+	}
+}
+
+// With unified-delay a probe of a round reads the whole first body, longer
+// than probeBodyLimit too, and asks again on the same connection.
+func TestAGetOfARoundWithUnifiedDelayAsksAgainAfterAWholeLongBody(t *testing.T) {
+	unifiedDelayOn(t)
+	urlTestMethodIs(t, http.MethodGet)
+	var later atomic.Int32
+	url := unifiedDelayServer(t, declaredBodyOf(2*probeBodyLimit),
+		func(w http.ResponseWriter, r *http.Request) {
+			later.Add(1)
+			noContent(w, r)
+		})
+	proxy := NewProxy(outbound.NewDirect())
+	if held := probeOnce(t, proxy, C.WithProbeBody(context.Background()), url); !held.OK() || later.Load() != 1 {
+		t.Fatalf("%s, второй запрос %d раз", held, later.Load())
 	}
 }

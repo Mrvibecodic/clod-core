@@ -1138,7 +1138,9 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 	if timeout == 0 {
 		timeout = 5000
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// The scheduled rounds read the whole body of a GET probe: traffic cut
+	// after the first kilobytes is found by them, not by the probes between.
+	ctx, cancel := context.WithCancel(C.WithProbeBody(context.Background()))
 
 	return &HealthCheck{
 		ctx:            ctx,

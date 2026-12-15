@@ -116,6 +116,10 @@ func URLTestConfigNow() URLTestConfig {
 // connection can carry the second request of unified-delay.
 const probeBodyLimit = 64 << 10
 
+// probeBodyMax is how much of the body a probe that reads it to the end reads:
+// a longer body counts as come whole.
+const probeBodyMax = 1 << 20
+
 const (
 	defaultHistoriesNum = 10
 )
@@ -394,8 +398,19 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	// The second request goes on this connection, which comes back only
 	// after the body of the first answer is read to its end.
+	wholeBody := C.ProbeBody(ctx)
 	reusable := true
-	if unifiedDelay && req.Method == http.MethodGet {
+	switch {
+	case req.Method != http.MethodGet:
+	case wholeBody:
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyMax+1))
+		if readErr != nil {
+			_ = resp.Body.Close()
+			status, stage, err = resp.StatusCode, C.ProbeStageBody, readErr
+			return
+		}
+		reusable = n <= probeBodyMax
+	case unifiedDelay:
 		reusable = resp.ContentLength <= probeBodyLimit
 		if reusable {
 			n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, probeBodyLimit+1))
