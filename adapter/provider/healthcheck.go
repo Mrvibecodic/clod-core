@@ -712,8 +712,16 @@ var probeFlights = struct {
 
 type probeFlight struct {
 	done    chan struct{}
+	body    bool
 	outcome probeOutcome
 	result  *C.ProbeResult
+}
+
+// takes reports whether a probe that reads the whole body or not (body) takes
+// the verdict of flight. A probe that stopped at the headers says nothing of a
+// cut body: a round waits for it and then probes the node itself.
+func (flight *probeFlight) takes(body bool) bool {
+	return flight.outcome != probeCancelled && (flight.body || !body)
 }
 
 func probeFlightKey(p C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) string {
@@ -926,6 +934,7 @@ func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.Int
 	}
 
 	key := probeFlightKey(p, url, expectedStatus)
+	body := C.ProbeBody(hc.ctx)
 	for {
 		probeFlights.Lock()
 		flight, running := probeFlights.m[key]
@@ -933,8 +942,11 @@ func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.Int
 			break
 		}
 		probeFlights.Unlock()
-		// Waiting for another probe of the node books no turn to its host.
-		C.ProbeBooked(hc.ctx)
+		// Waiting for another probe of the node books no turn to its host,
+		// unless this one probes the node itself after it.
+		if flight.body || !body {
+			C.ProbeBooked(hc.ctx)
+		}
 		select {
 		case <-flight.done:
 		case <-hc.ctx.Done():
@@ -942,12 +954,12 @@ func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.Int
 		}
 		// A probe cancelled with its own caller (another check, a client's
 		// round) found nothing out: this one probes the node itself.
-		if flight.outcome != probeCancelled {
+		if flight.takes(body) {
 			log.Debugln("[Проба] %s: проба уже шла у другой группы, взят её результат", p.Name())
 			return probeShared, flight.result
 		}
 	}
-	flight := &probeFlight{done: make(chan struct{})}
+	flight := &probeFlight{done: make(chan struct{}), body: body}
 	probeFlights.m[key] = flight
 	probeFlights.Unlock()
 	outcome, result := hc.probeOnce(p, recorder, url, expectedStatus, how.fresh)
