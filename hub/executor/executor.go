@@ -158,6 +158,7 @@ func GetGeneral() *config.General {
 		UnifiedDelay: adapter.UnifiedDelay.Load(),
 		TestMethod:   urlTest.Method,
 		TestURL:      urlTest.URL,
+		TestStatus:   urlTest.Status,
 		LogLevel:     log.Level(),
 		IPv6:         !resolver.DisableIPv6,
 		Interface:    dialer.DefaultInterface.Load(),
@@ -412,7 +413,7 @@ func updateGeneral(general *config.General, logging bool) {
 	keepalive.SetDisableKeepAlive(general.DisableKeepAlive)
 
 	adapter.UnifiedDelay.Store(general.UnifiedDelay)
-	adapter.SetURLTestConfig(general.TestMethod, general.TestURL)
+	adapter.SetURLTestConfig(general.TestMethod, general.TestURL, general.TestStatus)
 
 	dialer.DefaultInterface.Store(general.Interface)
 	dialer.DefaultRoutingMark.Store(int32(general.RoutingMark))

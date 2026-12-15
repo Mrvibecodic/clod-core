@@ -6,20 +6,20 @@ import "testing"
 // out, and delay tests go as without it.
 func TestUrlTestKeysInTheConfig(t *testing.T) {
 	for _, tc := range []struct {
-		raw             RawConfig
-		method, address string
+		raw                     RawConfig
+		method, address, status string
 	}{
-		{RawConfig{}, "HEAD", ""},
-		{RawConfig{URLTestMethod: "Get", URLTestURL: "https://check.example.com"}, "GET", "https://check.example.com"},
-		{RawConfig{URLTestMethod: "POST", URLTestURL: "https://check.example.com"}, "HEAD", ""},
-		{RawConfig{URLTestMethod: "GET", URLTestURL: "check.example.com"}, "GET", ""},
+		{RawConfig{}, "HEAD", "", ""},
+		{RawConfig{URLTestMethod: "Get", URLTestURL: "https://check.example.com", URLTestStatus: "200"}, "GET", "https://check.example.com", "200"},
+		{RawConfig{URLTestMethod: "POST", URLTestURL: "https://check.example.com", URLTestStatus: "200"}, "HEAD", "", ""},
+		{RawConfig{URLTestMethod: "GET", URLTestURL: "check.example.com", URLTestStatus: "two hundred"}, "GET", "", ""},
 	} {
 		general, err := parseGeneral(&tc.raw)
 		if err != nil {
 			t.Fatalf("%+v: %v", tc.raw, err)
 		}
-		if general.TestMethod != tc.method || general.TestURL != tc.address {
-			t.Fatalf("%q %q: %q %q", tc.raw.URLTestMethod, tc.raw.URLTestURL, general.TestMethod, general.TestURL)
+		if general.TestMethod != tc.method || general.TestURL != tc.address || general.TestStatus != tc.status {
+			t.Fatalf("%q %q %q: %q %q %q", tc.raw.URLTestMethod, tc.raw.URLTestURL, tc.raw.URLTestStatus, general.TestMethod, general.TestURL, general.TestStatus)
 		}
 	}
 }
