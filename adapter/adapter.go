@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -115,6 +116,8 @@ func URLTestConfigNow() URLTestConfig {
 // probeBodyLimit is how much of the body of a first answer is read so that the
 // connection can carry the second request of unified-delay.
 const probeBodyLimit = 64 << 10
+
+var errBodyUnread = errors.New("the node went down while the probe stopped at the headers")
 
 // probeBodyMax is how much of the body a probe that reads it to the end reads:
 // a longer body counts as come whole.
@@ -392,7 +395,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	// The second request goes on this connection, which comes back only
 	// after the body of the first answer is read to its end.
-	wholeBody := C.ProbeBody(ctx)
+	// Only a probe that gets the whole body brings a node back: one that
+	// stops reading at the headers would revive a node whose traffic is cut,
+	// a round may have found it so while this probe waited for them.
+	wholeBody := C.ProbeBody(ctx) || !p.AliveForTestUrl(url)
 	reusable := true
 	switch {
 	case req.Method != http.MethodGet:
@@ -428,6 +434,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
 			}
 		}
+	}
+
+	// A probe that stopped at the headers says nothing of a body cut: one that
+	// a check found while it ran does not bring the node back. The body read
+	// for the second request of unified-delay is not the answer it reports.
+	if req.Method == http.MethodGet && !wholeBody && !p.AliveForTestUrl(url) {
+		status, stage, err = resp.StatusCode, C.ProbeStageBody, errBodyUnread
+		return
 	}
 
 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))

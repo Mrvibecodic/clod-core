@@ -86,7 +86,8 @@ func HeldProbe(ctx context.Context) *ProbeResult {
 type probeBodyKey struct{}
 
 // WithProbeBody makes a GET probe through Proxy.URLTest read the body of its
-// answer to the end: a body that does not come whole fails the probe.
+// answer to the end: a body that does not come whole fails the probe. Probes
+// of a node that is not alive read it anyway.
 func WithProbeBody(ctx context.Context) context.Context {
 	return context.WithValue(ctx, probeBodyKey{}, struct{}{})
 }
