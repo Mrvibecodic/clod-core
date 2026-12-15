@@ -50,6 +50,7 @@ type General struct {
 	Mode              T.TunnelMode            `json:"mode"`
 	UnifiedDelay      bool                    `json:"unified-delay"`
 	TestMethod        string                  `json:"url-test-method"`
+	TestURL           string                  `json:"url-test-url"`
 	LogLevel          log.LogLevel            `json:"log-level"`
 	IPv6              bool                    `json:"ipv6"`
 	Interface         string                  `json:"interface-name"`
@@ -423,6 +424,7 @@ type RawConfig struct {
 	Mode                          T.TunnelMode            `yaml:"mode" json:"mode"`
 	UnifiedDelay                  bool                    `yaml:"unified-delay" json:"unified-delay"`
 	URLTestMethod                 string                  `yaml:"url-test-method" json:"url-test-method"`
+	URLTestURL                    string                  `yaml:"url-test-url" json:"url-test-url"`
 	LogLevel                      log.LogLevel            `yaml:"log-level" json:"log-level"`
 	IPv6                          bool                    `yaml:"ipv6" json:"ipv6"`
 	ExternalController            string                  `yaml:"external-controller" json:"external-controller"`
@@ -766,9 +768,9 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
-	testMethod, ok := adapter.ParseURLTestMethod(cfg.URLTestMethod)
-	if !ok {
-		log.Warnln("url-test-method: unknown method `%s`, delay tests send HEAD", cfg.URLTestMethod)
+	urlTest, problems := adapter.ParseURLTestConfig(cfg.URLTestMethod, cfg.URLTestURL)
+	for _, problem := range problems {
+		log.Warnln("%s", problem)
 	}
 	return &General{
 		Inbound: Inbound{
@@ -788,7 +790,8 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 			InboundMPTCP:      cfg.InboundMPTCP,
 		},
 		UnifiedDelay: cfg.UnifiedDelay,
-		TestMethod:   testMethod,
+		TestMethod:   urlTest.Method,
+		TestURL:      urlTest.URL,
 		Mode:         cfg.Mode,
 		LogLevel:     cfg.LogLevel,
 		IPv6:         cfg.IPv6,

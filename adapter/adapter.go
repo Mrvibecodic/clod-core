@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,34 +24,70 @@ import (
 
 var UnifiedDelay = atomic.NewBool(false)
 
-var urlTestGet = atomic.NewBool(false)
+// URLTestConfig is how delay tests go: url-test-method and url-test-url of the
+// config. URL is only with GET; empty, it leaves each test its own address.
+type URLTestConfig struct {
+	Method string
+	URL    string
+}
 
-// ParseURLTestMethod returns the HTTP method of delay tests that url-test-method
-// names: HEAD, the default, or GET, in any letter case. ok is false for anything
-// else, which is HEAD.
-func ParseURLTestMethod(method string) (_ string, ok bool) {
+var urlTest atomic.TypedValue[URLTestConfig]
+
+// ParseURLTestConfig reads url-test-method and url-test-url. Method is HEAD, the
+// default, or GET in any letter case. URL is an http or https address, only with
+// GET. A value it cannot use is left out, and problems tells why.
+func ParseURLTestConfig(method, address string) (cfg URLTestConfig, problems []string) {
 	switch m := strings.ToUpper(strings.TrimSpace(method)); m {
 	case "", http.MethodHead:
-		return http.MethodHead, true
+		cfg.Method = http.MethodHead
 	case http.MethodGet:
-		return http.MethodGet, true
+		cfg.Method = http.MethodGet
 	default:
-		return http.MethodHead, false
+		cfg.Method = http.MethodHead
+		problems = append(problems, fmt.Sprintf("url-test-method: unknown method `%s`, delay tests send HEAD", method))
 	}
+	get := cfg.Method == http.MethodGet
+
+	if address = strings.TrimSpace(address); address != "" {
+		u, err := url.Parse(address)
+		switch {
+		case !get:
+			problems = append(problems, "url-test-url works only with url-test-method: GET")
+		case err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || !validHostPort(u):
+			problems = append(problems, fmt.Sprintf("url-test-url: `%s` is not an http or https address, delay tests use their own", address))
+		default:
+			cfg.URL = address
+		}
+	}
+	return
 }
 
-// SetURLTestMethod sets the HTTP method of delay tests, as ParseURLTestMethod reads it.
-func SetURLTestMethod(method string) {
-	m, _ := ParseURLTestMethod(method)
-	urlTestGet.Store(m == http.MethodGet)
+func validHostPort(u *url.URL) bool {
+	host := u.Hostname()
+	// an IPv6 address needs brackets, or its colons are taken for a port
+	if host == "" || (strings.Contains(host, ":") && !strings.HasPrefix(u.Host, "[")) {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		return err == nil && n >= 1 && n <= 65535
+	}
+	return true
 }
 
-// URLTestMethod is the HTTP method of delay tests.
-func URLTestMethod() string {
-	if urlTestGet.Load() {
-		return http.MethodGet
+// SetURLTestConfig sets how delay tests go, as ParseURLTestConfig reads it.
+func SetURLTestConfig(method, address string) {
+	cfg, _ := ParseURLTestConfig(method, address)
+	urlTest.Store(cfg)
+}
+
+// URLTestConfigNow is how delay tests go now.
+func URLTestConfigNow() URLTestConfig {
+	cfg := urlTest.Load()
+	if cfg.Method == "" {
+		cfg.Method = http.MethodHead
 	}
-	return http.MethodHead
+	return cfg
 }
 
 // probeBodyLimit is how much of the body of a first answer is read so that the
@@ -252,7 +289,18 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	unifiedDelay := UnifiedDelay.Load()
 
-	addr, err := urlToMetadata(url)
+	// The config can send every test to its own address; the outcome is still
+	// recorded under the address of the test.
+	how := urlTest.Load()
+	method, target := http.MethodHead, url
+	if how.Method == http.MethodGet {
+		method = http.MethodGet
+		if how.URL != "" {
+			target = how.URL
+		}
+	}
+
+	addr, err := urlToMetadata(target)
 	if err != nil {
 		return
 	}
@@ -268,7 +316,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		_ = instance.Close()
 	}()
 
-	req, err := http.NewRequest(URLTestMethod(), url, nil)
+	req, err := http.NewRequest(method, target, nil)
 	if err != nil {
 		return
 	}
@@ -335,7 +383,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			delay = time.Since(second)
 			_ = resp.Body.Close()
 		} else {
-			if strings.HasPrefix(url, "http://") {
+			if target == url && strings.HasPrefix(url, "http://") {
 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
 			}

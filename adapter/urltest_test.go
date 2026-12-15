@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/utils"
 )
 
 // unifiedDelayServer answers the first request on a connection with first and
@@ -128,10 +130,14 @@ func TestAUnifiedDelayWhoseSecondAnswerComesIsTheSecondAnswers(t *testing.T) {
 	}
 }
 
+func urlTestIs(t *testing.T, method, address string) {
+	saved := URLTestConfigNow()
+	SetURLTestConfig(method, address)
+	t.Cleanup(func() { SetURLTestConfig(saved.Method, saved.URL) })
+}
+
 func urlTestMethodIs(t *testing.T, method string) {
-	saved := URLTestMethod()
-	SetURLTestMethod(method)
-	t.Cleanup(func() { SetURLTestMethod(saved) })
+	urlTestIs(t, method, "")
 }
 
 // url-test-method chooses the request of delay tests: HEAD unless it names GET.
@@ -378,5 +384,91 @@ func TestAGetWithUnifiedDelayDoesNotReadADeclaredLongBody(t *testing.T) {
 	}
 	if took := time.Since(began); took >= slow {
 		t.Fatalf("замер шёл %v: он читал тело, которое не нужно", took)
+	}
+}
+
+func countingServer(t *testing.T, answer http.HandlerFunc) (url string, methods *[]string) {
+	var mu sync.Mutex
+	methods = new([]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		*methods = append(*methods, r.Method)
+		mu.Unlock()
+		answer(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, methods
+}
+
+func answerWith(code int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
+}
+
+// With GET, url-test-url takes every delay test to its own address, and the
+// outcome stays under the address of the test, where groups look for it.
+func TestAGetGoesToUrlTestUrl(t *testing.T) {
+	group, groupGot := countingServer(t, answerWith(http.StatusNoContent))
+	own, ownGot := countingServer(t, answerWith(http.StatusNoContent))
+	urlTestIs(t, "GET", own+"/ping")
+
+	proxy := NewProxy(outbound.NewDirect())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := proxy.URLTest(ctx, group, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(*groupGot) != 0 || len(*ownGot) != 1 || (*ownGot)[0] != http.MethodGet {
+		t.Fatalf("адрес группы получил %v, свой адрес %v", *groupGot, *ownGot)
+	}
+	if !proxy.AliveForTestUrl(group) || proxy.LastDelayForTestUrl(group) == 0xffff {
+		t.Fatal("итог проверки не записан под адресом группы")
+	}
+}
+
+// Without GET, url-test-url changes nothing: a HEAD goes to the address of the
+// test and expects its status.
+func TestUrlTestUrlNeedsGet(t *testing.T) {
+	group, groupGot := countingServer(t, answerWith(http.StatusNoContent))
+	own, ownGot := countingServer(t, answerWith(http.StatusOK))
+	urlTestIs(t, "HEAD", own)
+	expect204, _ := utils.NewUnsignedRanges[uint16]("204")
+
+	proxy := NewProxy(outbound.NewDirect())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := proxy.URLTest(ctx, group, expect204); err != nil {
+		t.Fatal(err)
+	}
+	if len(*ownGot) != 0 || len(*groupGot) != 1 || (*groupGot)[0] != http.MethodHead || !proxy.AliveForTestUrl(group) {
+		t.Fatalf("адрес группы получил %v, свой адрес %v, живой %v", *groupGot, *ownGot, proxy.AliveForTestUrl(group))
+	}
+}
+
+func TestParseURLTestConfig(t *testing.T) {
+	for _, tc := range []struct {
+		method, address string
+		want            URLTestConfig
+		problems        int
+	}{
+		{"", "", URLTestConfig{Method: "HEAD"}, 0},
+		{"get", " https://check.example.com/ping ", URLTestConfig{"GET", "https://check.example.com/ping"}, 0},
+		{"GET", "HTTP://check.example.com", URLTestConfig{"GET", "HTTP://check.example.com"}, 0},
+		{"POST", "https://check.example.com", URLTestConfig{Method: "HEAD"}, 2},
+		{"HEAD", "https://check.example.com", URLTestConfig{Method: "HEAD"}, 1},
+		{"GET", "ftp://check.example.com", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "check.example.com/ping", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://:443", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:99999", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:0", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://[::1]:8443/ping", URLTestConfig{"GET", "https://[::1]:8443/ping"}, 0},
+		{"GET", "https://::1/ping", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:/ping", URLTestConfig{"GET", "https://check.example.com:/ping"}, 0},
+		{"GET", "https://user@check.example.com", URLTestConfig{"GET", "https://user@check.example.com"}, 0},
+	} {
+		got, problems := ParseURLTestConfig(tc.method, tc.address)
+		if got != tc.want || len(problems) != tc.problems {
+			t.Fatalf("%q %q: %+v %q, а не %+v и %d замечаний", tc.method, tc.address, got, problems, tc.want, tc.problems)
+		}
 	}
 }
