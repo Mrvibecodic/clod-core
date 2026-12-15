@@ -17,11 +17,24 @@ import (
 )
 
 // unifiedDelayServer answers the first request on a connection with first and
-// every later one with later.
+// every later one with later, and expects one connection.
 func unifiedDelayServer(t *testing.T, first, later http.HandlerFunc) string {
 	t.Helper()
+	url, conns := perConnectionServer(t, first, later)
+	t.Cleanup(func() {
+		if n := conns.Load(); n != 1 {
+			t.Errorf("замер открыл %d соединений, а не одно", n)
+		}
+	})
+	return url
+}
+
+// perConnectionServer answers the first request on a connection with first
+// and every later one with later, and counts the connections.
+func perConnectionServer(t *testing.T, first, later http.HandlerFunc) (string, *atomic.Int32) {
+	t.Helper()
 	srv := httptest.NewUnstartedServer(nil)
-	var conns atomic.Int32
+	conns := &atomic.Int32{}
 	srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
 		return context.WithValue(ctx, connSeen{}, &atomic.Int32{})
 	}
@@ -36,12 +49,7 @@ func unifiedDelayServer(t *testing.T, first, later http.HandlerFunc) string {
 	})
 	srv.Start()
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() {
-		if n := conns.Load(); n != 1 {
-			t.Errorf("замер открыл %d соединений, а не одно", n)
-		}
-	})
-	return srv.URL + "/generate_204"
+	return srv.URL + "/generate_204", conns
 }
 
 type connSeen struct{}
@@ -555,6 +563,27 @@ func TestAGetBetweenRoundsOfALiveNodeStopsAtTheHeaders(t *testing.T) {
 	}
 }
 
+// A node whose body was cut comes back only with the whole body: a probe
+// between rounds does not revive it at the headers.
+func TestANodeWithACutBodyComesBackOnlyWithTheWholeBody(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	proxy := NewProxy(outbound.NewDirect())
+	cut := cutBodyServer(t, 16<<10)
+	ctx, cancel := context.WithTimeout(C.WithProbeBody(context.Background()), time.Second)
+	_, _ = proxy.URLTest(ctx, cut, nil)
+	cancel()
+	if proxy.AliveForTestUrl(cut) {
+		t.Fatal("узел с обрезанным телом остался живым")
+	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	_, _ = proxy.URLTest(ctx, cut, nil)
+	cancel()
+	if proxy.AliveForTestUrl(cut) {
+		t.Fatal("проба вне проверки оживила узел по заголовкам")
+	}
+}
+
 // A body longer than probeBodyMax counts as come whole once that much came.
 func TestAGetOfARoundStopsAtProbeBodyMax(t *testing.T) {
 	urlTestMethodIs(t, http.MethodGet)
@@ -584,6 +613,58 @@ func TestAHeadOfARoundIsAsBefore(t *testing.T) {
 	}
 }
 
+// A probe that started while the node was alive and got its headers after a
+// round found its body cut reads the body too: it does not revive the node.
+func TestAProbeThatGetsItsHeadersAfterTheNodeWentDownReadsTheBody(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	release := make(chan struct{})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			<-release
+		}
+		w.Header().Set("Content-Length", "65536")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 16<<10))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	proxy := NewProxy(outbound.NewDirect())
+
+	between := make(chan struct{})
+	go func() {
+		defer close(between)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = proxy.URLTest(ctx, srv.URL, nil)
+	}()
+	for requests.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(C.WithProbeBody(context.Background()), time.Second)
+	_, _ = proxy.URLTest(ctx, srv.URL, nil)
+	cancel()
+	if proxy.AliveForTestUrl(srv.URL) {
+		t.Fatal("проверка не пометила узел с обрезанным телом")
+	}
+	close(release)
+	<-between
+	if proxy.AliveForTestUrl(srv.URL) {
+		t.Fatal("проба до заголовков оживила узел, помеченный проверкой")
+	}
+}
+
 // With unified-delay a probe of a round reads the whole first body, longer
 // than probeBodyLimit too, and asks again on the same connection.
 func TestAGetOfARoundWithUnifiedDelayAsksAgainAfterAWholeLongBody(t *testing.T) {
@@ -598,5 +679,142 @@ func TestAGetOfARoundWithUnifiedDelayAsksAgainAfterAWholeLongBody(t *testing.T) 
 	proxy := NewProxy(outbound.NewDirect())
 	if held := probeOnce(t, proxy, C.WithProbeBody(context.Background()), url); !held.OK() || later.Load() != 1 {
 		t.Fatalf("%s, второй запрос %d раз", held, later.Load())
+	}
+}
+
+// With unified-delay a probe between rounds reads a short body for the second
+// request; a body that stops on its way while a round marks the node down
+// fails it too, and the node stays down.
+func TestAProbeWithUnifiedDelayDoesNotReviveANodeWhoseBodyIsCut(t *testing.T) {
+	unifiedDelayOn(t)
+	urlTestMethodIs(t, http.MethodGet)
+	read := make(chan struct{})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := requests.Add(1) == 1
+		w.Header().Set("Content-Length", strconv.Itoa(32<<10))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 16<<10))
+		_ = http.NewResponseController(w).Flush()
+		if first {
+			close(read)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	proxy := NewProxy(outbound.NewDirect())
+
+	between := make(chan struct{})
+	go func() {
+		defer close(between)
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		_, _ = proxy.URLTest(ctx, srv.URL, nil)
+	}()
+	<-read
+	ctx, cancel := context.WithTimeout(C.WithProbeBody(context.Background()), 500*time.Millisecond)
+	_, _ = proxy.URLTest(ctx, srv.URL, nil)
+	cancel()
+	if proxy.AliveForTestUrl(srv.URL) {
+		t.Fatal("проверка не пометила узел с обрезанным телом")
+	}
+	<-between
+	if proxy.AliveForTestUrl(srv.URL) {
+		t.Fatal("проба с unified-delay оживила узел, помеченный проверкой")
+	}
+}
+
+// With unified-delay a probe that went down meanwhile does not come back with
+// the second answer: the probe stopped at the headers.
+func TestAProbeWhoseNodeWentDownBeforeTheSecondAnswerDoesNotReviveIt(t *testing.T) {
+	unifiedDelayOn(t)
+	urlTestMethodIs(t, http.MethodGet)
+	release := make(chan struct{})
+	waiting := make(chan struct{})
+	var firsts atomic.Int32
+	url, _ := perConnectionServer(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			if firsts.Add(1) == 1 {
+				noContent(w, r)
+				return
+			}
+			w.Header().Set("Content-Length", "65536")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(make([]byte, 16<<10))
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			close(waiting)
+			select {
+			case <-release:
+			case <-time.After(3 * time.Second):
+			}
+			noContent(w, r)
+		})
+	proxy := NewProxy(outbound.NewDirect())
+
+	between := make(chan struct{})
+	go func() {
+		defer close(between)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = proxy.URLTest(ctx, url, nil)
+	}()
+	<-waiting
+	ctx, cancel := context.WithTimeout(C.WithProbeBody(context.Background()), 500*time.Millisecond)
+	_, _ = proxy.URLTest(ctx, url, nil)
+	cancel()
+	if proxy.AliveForTestUrl(url) {
+		t.Fatal("проверка не пометила узел с обрезанным телом")
+	}
+	close(release)
+	<-between
+	if proxy.AliveForTestUrl(url) {
+		t.Fatal("проба до заголовков оживила узел вторым ответом")
+	}
+}
+
+// A probe between rounds of a node that is down brings it back once the whole
+// body comes.
+func TestAProbeOfANodeThatIsDownBringsItBackWithTheWholeBody(t *testing.T) {
+	urlTestMethodIs(t, http.MethodGet)
+	var cut atomic.Bool
+	cut.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(32<<10))
+		w.WriteHeader(http.StatusOK)
+		if !cut.Load() {
+			_, _ = w.Write(make([]byte, 32<<10))
+			return
+		}
+		_, _ = w.Write(make([]byte, 16<<10))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	proxy := NewProxy(outbound.NewDirect())
+
+	ctx, cancel := context.WithTimeout(C.WithProbeBody(context.Background()), 500*time.Millisecond)
+	_, _ = proxy.URLTest(ctx, srv.URL, nil)
+	cancel()
+	if proxy.AliveForTestUrl(srv.URL) {
+		t.Fatal("проверка не пометила узел с обрезанным телом")
+	}
+	cut.Store(false)
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	_, err := proxy.URLTest(ctx, srv.URL, nil)
+	cancel()
+	if err != nil || !proxy.AliveForTestUrl(srv.URL) {
+		t.Fatalf("целое тело не вернуло узел: %v", err)
 	}
 }
