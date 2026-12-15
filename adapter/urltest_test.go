@@ -130,14 +130,14 @@ func TestAUnifiedDelayWhoseSecondAnswerComesIsTheSecondAnswers(t *testing.T) {
 	}
 }
 
-func urlTestIs(t *testing.T, method, address string) {
+func urlTestIs(t *testing.T, method, address, status string) {
 	saved := URLTestConfigNow()
-	SetURLTestConfig(method, address)
-	t.Cleanup(func() { SetURLTestConfig(saved.Method, saved.URL) })
+	SetURLTestConfig(method, address, status)
+	t.Cleanup(func() { SetURLTestConfig(saved.Method, saved.URL, saved.Status) })
 }
 
 func urlTestMethodIs(t *testing.T, method string) {
-	urlTestIs(t, method, "")
+	urlTestIs(t, method, "", "")
 }
 
 // url-test-method chooses the request of delay tests: HEAD unless it names GET.
@@ -409,7 +409,7 @@ func answerWith(code int) http.HandlerFunc {
 func TestAGetGoesToUrlTestUrl(t *testing.T) {
 	group, groupGot := countingServer(t, answerWith(http.StatusNoContent))
 	own, ownGot := countingServer(t, answerWith(http.StatusNoContent))
-	urlTestIs(t, "GET", own+"/ping")
+	urlTestIs(t, "GET", own+"/ping", "")
 
 	proxy := NewProxy(outbound.NewDirect())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -425,12 +425,40 @@ func TestAGetGoesToUrlTestUrl(t *testing.T) {
 	}
 }
 
-// Without GET, url-test-url changes nothing: a HEAD goes to the address of the
-// test and expects its status.
-func TestUrlTestUrlNeedsGet(t *testing.T) {
+// With GET, url-test-status replaces the expected status of every test; without
+// it the test keeps its own.
+func TestUrlTestStatusReplacesTheExpectedStatusOfTheTest(t *testing.T) {
+	expect204, err := utils.NewUnsignedRanges[uint16]("204")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status string
+		alive  bool
+	}{
+		{"", false},
+		{"200", true},
+		{"200-299/302", true},
+		{"404", false},
+	} {
+		own, _ := countingServer(t, answerWith(http.StatusOK))
+		urlTestIs(t, "GET", own, tc.status)
+		proxy := NewProxy(outbound.NewDirect())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, _ = proxy.URLTest(ctx, "https://group.example.com/generate_204", expect204)
+		cancel()
+		if got := proxy.AliveForTestUrl("https://group.example.com/generate_204"); got != tc.alive {
+			t.Fatalf("url-test-status %q, ответ 200: живой %v, а не %v", tc.status, got, tc.alive)
+		}
+	}
+}
+
+// Without GET, url-test-url and url-test-status change nothing: a HEAD goes to
+// the address of the test and expects its status.
+func TestUrlTestUrlAndStatusNeedGet(t *testing.T) {
 	group, groupGot := countingServer(t, answerWith(http.StatusNoContent))
 	own, ownGot := countingServer(t, answerWith(http.StatusOK))
-	urlTestIs(t, "HEAD", own)
+	urlTestIs(t, "HEAD", own, "200")
 	expect204, _ := utils.NewUnsignedRanges[uint16]("204")
 
 	proxy := NewProxy(outbound.NewDirect())
@@ -446,29 +474,30 @@ func TestUrlTestUrlNeedsGet(t *testing.T) {
 
 func TestParseURLTestConfig(t *testing.T) {
 	for _, tc := range []struct {
-		method, address string
-		want            URLTestConfig
-		problems        int
+		method, address, status string
+		want                    URLTestConfig
+		problems                int
 	}{
-		{"", "", URLTestConfig{Method: "HEAD"}, 0},
-		{"get", " https://check.example.com/ping ", URLTestConfig{"GET", "https://check.example.com/ping"}, 0},
-		{"GET", "HTTP://check.example.com", URLTestConfig{"GET", "HTTP://check.example.com"}, 0},
-		{"POST", "https://check.example.com", URLTestConfig{Method: "HEAD"}, 2},
-		{"HEAD", "https://check.example.com", URLTestConfig{Method: "HEAD"}, 1},
-		{"GET", "ftp://check.example.com", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "check.example.com/ping", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://:443", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://check.example.com:99999", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://check.example.com:0", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://[::1]:8443/ping", URLTestConfig{"GET", "https://[::1]:8443/ping"}, 0},
-		{"GET", "https://::1/ping", URLTestConfig{Method: "GET"}, 1},
-		{"GET", "https://check.example.com:/ping", URLTestConfig{"GET", "https://check.example.com:/ping"}, 0},
-		{"GET", "https://user@check.example.com", URLTestConfig{"GET", "https://user@check.example.com"}, 0},
+		{"", "", "", URLTestConfig{Method: "HEAD"}, 0},
+		{"get", " https://check.example.com/ping ", " 200/204 ", URLTestConfig{"GET", "https://check.example.com/ping", "200/204"}, 0},
+		{"GET", "HTTP://check.example.com", "", URLTestConfig{"GET", "HTTP://check.example.com", ""}, 0},
+		{"POST", "https://check.example.com", "200", URLTestConfig{Method: "HEAD"}, 3},
+		{"HEAD", "https://check.example.com", "", URLTestConfig{Method: "HEAD"}, 1},
+		{"GET", "ftp://check.example.com", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "check.example.com/ping", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://:443", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:99999", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:0", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://[::1]:8443/ping", "", URLTestConfig{"GET", "https://[::1]:8443/ping", ""}, 0},
+		{"GET", "https://::1/ping", "", URLTestConfig{Method: "GET"}, 1},
+		{"GET", "https://check.example.com:/ping", "", URLTestConfig{"GET", "https://check.example.com:/ping", ""}, 0},
+		{"GET", "https://user@check.example.com", "", URLTestConfig{"GET", "https://user@check.example.com", ""}, 0},
+		{"GET", "", "two hundred", URLTestConfig{Method: "GET"}, 1},
 	} {
-		got, problems := ParseURLTestConfig(tc.method, tc.address)
+		got, problems := ParseURLTestConfig(tc.method, tc.address, tc.status)
 		if got != tc.want || len(problems) != tc.problems {
-			t.Fatalf("%q %q: %+v %q, а не %+v и %d замечаний", tc.method, tc.address, got, problems, tc.want, tc.problems)
+			t.Fatalf("%q %q %q: %+v %q, а не %+v и %d замечаний", tc.method, tc.address, tc.status, got, problems, tc.want, tc.problems)
 		}
 	}
 }

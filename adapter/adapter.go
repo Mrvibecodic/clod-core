@@ -24,19 +24,27 @@ import (
 
 var UnifiedDelay = atomic.NewBool(false)
 
-// URLTestConfig is how delay tests go: url-test-method and url-test-url of the
-// config. URL is only with GET; empty, it leaves each test its own address.
+// URLTestConfig is how delay tests go: url-test-method, url-test-url and
+// url-test-status of the config. URL and Status are only with GET; empty, they
+// leave each test its own address and expected status.
 type URLTestConfig struct {
 	Method string
 	URL    string
+	Status string
 }
 
-var urlTest atomic.TypedValue[URLTestConfig]
+type urlTestNow struct {
+	URLTestConfig
+	status utils.IntRanges[uint16]
+}
 
-// ParseURLTestConfig reads url-test-method and url-test-url. Method is HEAD, the
-// default, or GET in any letter case. URL is an http or https address, only with
-// GET. A value it cannot use is left out, and problems tells why.
-func ParseURLTestConfig(method, address string) (cfg URLTestConfig, problems []string) {
+var urlTest atomic.TypedValue[urlTestNow]
+
+// ParseURLTestConfig reads url-test-method, url-test-url and url-test-status.
+// Method is HEAD, the default, or GET in any letter case. URL is an http or
+// https address and Status is like expected-status, both only with GET. A
+// value it cannot use is left out, and problems tells why.
+func ParseURLTestConfig(method, address, status string) (cfg URLTestConfig, problems []string) {
 	switch m := strings.ToUpper(strings.TrimSpace(method)); m {
 	case "", http.MethodHead:
 		cfg.Method = http.MethodHead
@@ -59,6 +67,18 @@ func ParseURLTestConfig(method, address string) (cfg URLTestConfig, problems []s
 			cfg.URL = address
 		}
 	}
+
+	if status = strings.TrimSpace(status); status != "" {
+		_, err := utils.NewUnsignedRanges[uint16](status)
+		switch {
+		case !get:
+			problems = append(problems, "url-test-status works only with url-test-method: GET")
+		case err != nil:
+			problems = append(problems, fmt.Sprintf("url-test-status: `%s`: %v, delay tests use their own", status, err))
+		default:
+			cfg.Status = status
+		}
+	}
 	return
 }
 
@@ -76,14 +96,16 @@ func validHostPort(u *url.URL) bool {
 }
 
 // SetURLTestConfig sets how delay tests go, as ParseURLTestConfig reads it.
-func SetURLTestConfig(method, address string) {
-	cfg, _ := ParseURLTestConfig(method, address)
-	urlTest.Store(cfg)
+func SetURLTestConfig(method, address, status string) {
+	cfg, _ := ParseURLTestConfig(method, address, status)
+	now := urlTestNow{URLTestConfig: cfg}
+	now.status, _ = utils.NewUnsignedRanges[uint16](cfg.Status)
+	urlTest.Store(now)
 }
 
 // URLTestConfigNow is how delay tests go now.
 func URLTestConfigNow() URLTestConfig {
-	cfg := urlTest.Load()
+	cfg := urlTest.Load().URLTestConfig
 	if cfg.Method == "" {
 		cfg.Method = http.MethodHead
 	}
@@ -295,14 +317,17 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	unifiedDelay := UnifiedDelay.Load()
 
-	// The config can send every test to its own address; the outcome is still
-	// recorded under the address of the test.
+	// The config can send every test to its own address and expect its own
+	// status; the outcome is still recorded under the address of the test.
 	how := urlTest.Load()
 	method, target := http.MethodHead, url
 	if how.Method == http.MethodGet {
 		method = http.MethodGet
 		if how.URL != "" {
 			target = how.URL
+		}
+		if how.Status != "" {
+			expectedStatus = how.status
 		}
 	}
 

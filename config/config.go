@@ -51,6 +51,7 @@ type General struct {
 	UnifiedDelay      bool                    `json:"unified-delay"`
 	TestMethod        string                  `json:"url-test-method"`
 	TestURL           string                  `json:"url-test-url"`
+	TestStatus        string                  `json:"url-test-status"`
 	LogLevel          log.LogLevel            `json:"log-level"`
 	IPv6              bool                    `json:"ipv6"`
 	Interface         string                  `json:"interface-name"`
@@ -425,6 +426,7 @@ type RawConfig struct {
 	UnifiedDelay                  bool                    `yaml:"unified-delay" json:"unified-delay"`
 	URLTestMethod                 string                  `yaml:"url-test-method" json:"url-test-method"`
 	URLTestURL                    string                  `yaml:"url-test-url" json:"url-test-url"`
+	URLTestStatus                 string                  `yaml:"url-test-status" json:"url-test-status"`
 	LogLevel                      log.LogLevel            `yaml:"log-level" json:"log-level"`
 	IPv6                          bool                    `yaml:"ipv6" json:"ipv6"`
 	ExternalController            string                  `yaml:"external-controller" json:"external-controller"`
@@ -768,7 +770,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
-	urlTest, problems := adapter.ParseURLTestConfig(cfg.URLTestMethod, cfg.URLTestURL)
+	urlTest, problems := adapter.ParseURLTestConfig(cfg.URLTestMethod, cfg.URLTestURL, cfg.URLTestStatus)
 	for _, problem := range problems {
 		log.Warnln("%s", problem)
 	}
@@ -792,6 +794,7 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 		UnifiedDelay: cfg.UnifiedDelay,
 		TestMethod:   urlTest.Method,
 		TestURL:      urlTest.URL,
+		TestStatus:   urlTest.Status,
 		Mode:         cfg.Mode,
 		LogLevel:     cfg.LogLevel,
 		IPv6:         cfg.IPv6,
