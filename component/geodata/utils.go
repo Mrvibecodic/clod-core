@@ -63,7 +63,9 @@ func Verify(name string) error {
 	}
 }
 
-var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: true}
+// The parsed list is needed only to build matchers, which do not refer to it: it is shared by the loads
+// in flight and not stored, or the "cn" list alone (InitGeoSite checks the file by it) would hold 12 MB.
+var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{}
 var loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
 
 func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
