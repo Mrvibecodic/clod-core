@@ -1,6 +1,7 @@
 package geodata_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -101,4 +102,51 @@ func TestGeoSiteConcurrentLoads(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// Connections that asked for the list together all got the failure of one load: it must not outlive them.
+func TestGeoDataSharedFailureIsNotStored(t *testing.T) {
+	loads := map[string]func(string) error{
+		"geosite": func(name string) error { _, err := geodata.LoadGeoSiteMatcher(name); return err },
+		"geoip":   func(name string) error { _, err := geodata.LoadGeoIPMatcher(name); return err },
+	}
+	for kind, load := range loads {
+		t.Run(kind, func(t *testing.T) {
+			setHome(t)
+			geodata.ClearGeoIPCache()
+			t.Cleanup(geodata.ClearGeoIPCache)
+			names := make([]string, 50)
+			for i := range names {
+				names[i] = fmt.Sprintf("test%d", i)
+			}
+			for _, name := range names {
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for i := 0; i < 64; i++ {
+					wg.Add(1)
+					go func(name string) {
+						defer wg.Done()
+						<-start
+						assert.Error(t, load(name))
+					}(name)
+				}
+				close(start)
+				wg.Wait()
+			}
+
+			var sites []*router.GeoSite
+			var ips router.GeoIPList
+			for _, name := range names {
+				sites = append(sites, site(name, "a.example"))
+				ips.Entry = append(ips.Entry, &router.GeoIP{CountryCode: name, Cidr: []*router.CIDR{{Ip: []byte{192, 0, 2, 0}, Prefix: 24}}})
+			}
+			writeGeoSite(t, sites...)
+			data, err := proto.Marshal(&ips)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(C.Path.HomeDir(), "GeoIP.dat"), data, 0o644))
+			for _, name := range names {
+				assert.NoError(t, load(name), name)
+			}
+		})
+	}
 }

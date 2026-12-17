@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
@@ -96,9 +97,9 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
 	}
-	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
+	matcher, err, _ := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
 		log.Infoln("Load GeoSite rule: %s", matcherName)
-		domains, err, shared := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
+		domains, err, _ := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
 			geoLoader, err := GetGeoDataLoader(geoLoaderName)
 			if err != nil {
 				return nil, err
@@ -106,9 +107,6 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 			return geoLoader.LoadGeoSite(listName)
 		})
 		if err != nil {
-			if !shared {
-				loadGeoSiteMatcherListSF.Forget(listName) // don't store the error result
-			}
 			return nil, err
 		}
 
@@ -143,9 +141,6 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
 		}
 	})
 	if err != nil {
-		if !shared {
-			loadGeoSiteMatcherSF.Forget(matcherName) // don't store the error result
-		}
 		return nil, err
 	}
 	if not {
@@ -183,7 +178,6 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	})
 	if err != nil {
 		if !shared {
-			loadGeoIPMatcherSF.Forget(country) // don't store the error result
 			log.Warnln("Load GeoIP rule: %s", country)
 		}
 		return nil, err
@@ -194,11 +188,20 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	return matcher, nil
 }
 
+var cacheClears atomic.Uint32
+
+// CacheClears changes each time the matchers are to be loaded from new files.
+func CacheClears() uint32 {
+	return cacheClears.Load()
+}
+
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+	cacheClears.Add(1)
 }
 
 func ClearGeoIPCache() {
 	loadGeoIPMatcherSF.Reset()
+	cacheClears.Add(1)
 }
