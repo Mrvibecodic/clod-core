@@ -54,6 +54,9 @@ func SetSiteMatcher(newMatcher string) {
 func Verify(name string) error {
 	switch name {
 	case C.GeositeName:
+		if geoLoaderName == "memconservative" && hasIntactGeoSiteList(C.Path.GetAssetLocation(name), "CN") {
+			return nil
+		}
 		_, err := LoadGeoSiteMatcher("CN")
 		return err
 	case C.GeoipName:
