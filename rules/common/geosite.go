@@ -17,6 +17,7 @@ type GEOSITE struct {
 	country    string
 	adapter    string
 	recodeSize int
+	load       geoLoad[router.DomainMatcher]
 }
 
 func (gs *GEOSITE) RuleType() C.RuleType {
@@ -49,7 +50,7 @@ func (gs *GEOSITE) Payload() string {
 }
 
 func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
-	matcher, err := geodata.LoadGeoSiteMatcher(gs.country)
+	matcher, err := gs.load.get(geodata.LoadGeoSiteMatcher, gs.country)
 	if err != nil {
 		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}

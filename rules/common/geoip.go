@@ -21,6 +21,7 @@ type GEOIP struct {
 	adapter     string
 	noResolveIP bool
 	isSourceIP  bool
+	load        geoLoad[router.IPMatcher]
 }
 
 var _ C.Rule = (*GEOIP)(nil)
@@ -179,7 +180,7 @@ func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
-	geoIPMatcher, err := geodata.LoadGeoIPMatcher(g.country)
+	geoIPMatcher, err := g.load.get(geodata.LoadGeoIPMatcher, g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}

@@ -76,7 +76,7 @@ type Group[T any] struct {
 	mu sync.Mutex          // protects m
 	m  map[string]*call[T] // lazily initialized
 
-	StoreResult bool
+	StoreResult bool // a failed call is never stored
 }
 
 // Result holds the results of Do, so they can be passed
@@ -160,7 +160,7 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		c.wg.Done()
-		if g.m[key] == c && !g.StoreResult {
+		if g.m[key] == c && (!g.StoreResult || c.err != nil) {
 			delete(g.m, key)
 		}
 
