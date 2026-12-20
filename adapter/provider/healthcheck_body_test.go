@@ -123,3 +123,38 @@ func TestARoundProbesItselfAfterAProbeThatStoppedAtTheHeaders(t *testing.T) {
 		t.Fatalf("проверка взяла итог пробы до заголовков: %v, живой %v", outcome, p.AliveForTestUrl(srv.URL))
 	}
 }
+
+// A HEAD probe reads no body: a round takes the verdict of a probe of the
+// node already running, as it does without url-test-method.
+func TestARoundTakesTheVerdictOfARunningProbeOfAHead(t *testing.T) {
+	saved := adapter.URLTestConfigNow()
+	adapter.SetURLTestConfig(http.MethodHead, "", "")
+	t.Cleanup(func() { adapter.SetURLTestConfig(saved.Method, saved.URL, saved.Status) })
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	p := adapter.NewProxy(outbound.NewDirect())
+	between := make(chan error, 1)
+	go func() {
+		_, err := ProbeNode(context.Background(), p, srv.URL, nil, time.Second)
+		between <- err
+	}()
+	for requests.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	hc := NewHealthCheck(nil, srv.URL, 1000, 0, false, nil)
+	defer hc.close()
+	outcome, result := hc.probe(p, srv.URL, nil)
+	if err := <-between; err != nil {
+		t.Fatalf("проба между проверками: %v", err)
+	}
+	if outcome != probeShared || result == nil || !result.OK() || requests.Load() != 1 {
+		t.Fatalf("проверка не взяла итог идущей пробы HEAD: %v, запросов %d", outcome, requests.Load())
+	}
+}
