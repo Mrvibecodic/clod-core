@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/atomic"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
@@ -17,6 +18,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/dlclark/regexp2"
+	"github.com/metacubex/http"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -934,7 +936,7 @@ func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.Int
 	}
 
 	key := probeFlightKey(p, url, expectedStatus)
-	body := C.ProbeBody(hc.ctx)
+	body := C.ProbeBody(hc.ctx) && adapter.URLTestConfigNow().Method == http.MethodGet
 	for {
 		probeFlights.Lock()
 		flight, running := probeFlights.m[key]
