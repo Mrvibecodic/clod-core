@@ -11,13 +11,8 @@ import (
 // logged collects what the core logs while f runs.
 func logged(t *testing.T, f func()) []string {
 	t.Helper()
-	was := log.Level()
-	log.SetLevel(log.DEBUG)
 	sub := log.Subscribe()
-	defer func() {
-		log.UnSubscribe(sub)
-		log.SetLevel(was)
-	}()
+	defer log.UnSubscribe(sub)
 	f()
 	var lines []string
 	for {
