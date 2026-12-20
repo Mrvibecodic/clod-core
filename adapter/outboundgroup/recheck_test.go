@@ -22,7 +22,7 @@ func settle(d time.Duration) { time.Sleep(d) }
 // after each wait, and no more when the waits are over.
 func TestTheNodeLeftIsProbedAfterEachWait(t *testing.T) {
 	a := deadNode("A")
-	gb, _, d := askedGroup(a)
+	gb, _, d := askedGroup(t, a)
 	gb.recheck(a, d, quick)
 	settle(3 * time.Second)
 	if got := a.asks.Load(); got != 3 {
@@ -34,7 +34,7 @@ func TestTheNodeLeftIsProbedAfterEachWait(t *testing.T) {
 // probed no more.
 func TestTheNodeThatAnswersAgainIsGivenBackToTheGroup(t *testing.T) {
 	a := deadNode("A")
-	gb, _, d := askedGroup(a)
+	gb, _, d := askedGroup(t, a)
 	var again atomic.Int32
 	d.again = func() { again.Add(1) }
 	a.answers.Store(true)
@@ -50,7 +50,7 @@ func TestTheNodeThatAnswersAgainIsGivenBackToTheGroup(t *testing.T) {
 func TestOnlyTheLastNodeLeftIsProbed(t *testing.T) {
 	a, b := deadNode("A"), deadNode("B")
 	alive := askedNode("C", "192.0.2.3", true)
-	gb, _, d := askedGroup(a, b, alive)
+	gb, _, d := askedGroup(t, a, b, alive)
 	once := []time.Duration{100 * time.Millisecond}
 	gb.recheck(a, d, once)
 	gb.recheck(alive, d, once)

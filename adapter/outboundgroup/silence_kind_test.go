@@ -31,12 +31,13 @@ func described(name, host string, node adapter.Node, answers bool) *describedPro
 	return &describedProxy{askedProxy: askedNode(name, host, answers), tp: C.Vless, node: node}
 }
 
-func describedGroup(nodes ...*describedProxy) (*GroupBase, doubt) {
+func describedGroup(t *testing.T, nodes ...*describedProxy) (*GroupBase, doubt) {
 	proxies := make([]C.Proxy, len(nodes))
 	for i, n := range nodes {
 		proxies[i] = n
 	}
 	gb := NewGroupBase(GroupBaseOption{Name: "auto", TestTimeout: 300, Providers: []P.ProxyProvider{&countingProvider{proxies: proxies}}})
+	endSeries(t, gb)
 	return gb, doubt{url: "http://probe.invalid/", all: gb.healthCheck, next: func(but C.Proxy) []C.Proxy {
 		return aliveBut(gb.GetProxies(false), but, "")
 	}}
@@ -53,7 +54,7 @@ func TestOneTransportDownOnEveryServerIsNoLostNetwork(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		nodes = append(nodes, described("X"+strconv.Itoa(i), "192.0.2."+strconv.Itoa(i), xhttpNode, true))
 	}
-	gb, d := describedGroup(nodes...)
+	gb, d := describedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if !nodes[0].dead.Load() || quiet(gb) {
 		t.Fatalf("the node in doubt: dead %v, taken for a lost network %v", nodes[0].dead.Load(), quiet(gb))
@@ -75,7 +76,7 @@ func TestAWitnessOfAnotherKindIsOfAnotherServer(t *testing.T) {
 			nodes = append(nodes, described("H"+strconv.Itoa(i)+kind.Network, "192.0.2."+strconv.Itoa(i), kind, i != 1))
 		}
 	}
-	gb, d := describedGroup(nodes...)
+	gb, d := describedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if !nodes[0].dead.Load() {
 		t.Fatal("the node of the server that went down is not dead")
@@ -156,7 +157,7 @@ func TestNobodyAnsweringAmongManyKindsStaysWithinTheBound(t *testing.T) {
 			nodes = append(nodes, described(kind.Network+strconv.Itoa(i), "192.0.2."+strconv.Itoa(i), kind, false))
 		}
 	}
-	gb, d := describedGroup(nodes...)
+	gb, d := describedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	asked, tries := 0, int32(0)
 	for _, n := range nodes[1:] {

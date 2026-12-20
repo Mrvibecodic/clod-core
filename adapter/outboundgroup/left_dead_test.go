@@ -16,7 +16,7 @@ func followed(gb *GroupBase) (C.Proxy, int32) {
 }
 
 // The series sleeps for seconds: a newer one ends it before it probes the
-// nodes of the test, which cannot be probed.
+// nodes of a test that is over.
 func endSeries(t *testing.T, gb *GroupBase) {
 	t.Cleanup(func() { gb.rechecks.Add(1) })
 }

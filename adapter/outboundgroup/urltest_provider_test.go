@@ -90,6 +90,7 @@ func TestURLTestProviderReplacement(t *testing.T) {
 			old := &urlTestProxy{name: "current", alive: true, delay: 1000}
 			provider := &urlTestProvider{proxies: []C.Proxy{candidate, old}, version: 1}
 			group := newURLTestForTest(provider, old, 1500)
+			endSeries(t, group.GroupBase)
 			if got := group.fast(false); got != old {
 				t.Fatal("initial selection changed within tolerance")
 			}
