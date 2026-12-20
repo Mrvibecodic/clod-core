@@ -93,13 +93,14 @@ func askedNode(name, host string, answers bool) *askedProxy {
 	return n
 }
 
-func askedGroup(nodes ...*askedProxy) (*GroupBase, *countingProvider, doubt) {
+func askedGroup(t *testing.T, nodes ...*askedProxy) (*GroupBase, *countingProvider, doubt) {
 	proxies := make([]C.Proxy, len(nodes))
 	for i, n := range nodes {
 		proxies[i] = n
 	}
 	provider := &countingProvider{proxies: proxies}
 	gb := NewGroupBase(GroupBaseOption{Name: "auto", TestTimeout: 300, Providers: []P.ProxyProvider{provider}})
+	endSeries(t, gb)
 	return gb, provider, doubt{url: "http://probe.invalid/", all: gb.healthCheck, next: func(but C.Proxy) []C.Proxy {
 		return aliveBut(gb.GetProxies(false), but, "")
 	}}
@@ -116,7 +117,7 @@ func quiet(gb *GroupBase) bool {
 // checked.
 func TestASilentNodeBesideAnAnsweringOneIsMarkedDead(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if !a.dead.Load() || a.records() != 1 {
 		t.Fatalf("the silent node: dead %v, records %d", a.dead.Load(), a.records())
@@ -137,7 +138,7 @@ func TestASilentNodeBesideAnAnsweringOneIsMarkedDead(t *testing.T) {
 // pause.
 func TestANodeThatAnswersLeavesNothingWritten(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if a.records() != 0 || b.records() != 0 {
 		t.Fatalf("written to the node %d, to the witness %d, want nothing", a.records(), b.records())
@@ -155,7 +156,7 @@ func TestANodeThatAnswersLeavesNothingWritten(t *testing.T) {
 // the pause.
 func TestNobodyAnsweringLeavesNothingWritten(t *testing.T) {
 	a, b, c := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", false), askedNode("C", "192.0.2.3", false)
-	gb, provider, d := askedGroup(a, b, c)
+	gb, provider, d := askedGroup(t, a, b, c)
 	gb.askOf(a, d, false)
 	if a.records() != 0 || b.records() != 0 || c.records() != 0 {
 		t.Fatalf("written %d, %d, %d, want nothing", a.records(), b.records(), c.records())
@@ -176,7 +177,7 @@ func TestNobodyAnsweringLeavesNothingWritten(t *testing.T) {
 func TestANodeWithNobodyBesideHasTheWholeGroupChecked(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
 	b.dead.Store(true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if got := provider.checks.Load(); got != 1 {
 		t.Fatalf("the whole group was checked %d times, want once", got)
@@ -191,7 +192,7 @@ func TestANodeWithNobodyBesideHasTheWholeGroupChecked(t *testing.T) {
 func TestWitnessesAreTheFirstFewTheGroupWouldGoTo(t *testing.T) {
 	a := askedNode("A", "192.0.2.1", false)
 	rest := []*askedProxy{askedNode("B", "192.0.2.2", true), askedNode("C", "192.0.2.3", true), askedNode("D", "192.0.2.4", true), askedNode("E", "192.0.2.5", true)}
-	gb, _, d := askedGroup(append([]*askedProxy{a}, rest...)...)
+	gb, _, d := askedGroup(t, append([]*askedProxy{a}, rest...)...)
 	gb.askOf(a, d, false)
 	for i, n := range rest {
 		if asked := n.asks.Load() > 0; asked != (i < silenceWitnesses) {
@@ -206,7 +207,7 @@ func TestWitnessesAreTheFirstFewTheGroupWouldGoTo(t *testing.T) {
 // proof yet: the second look adds a node of a server not asked (G).
 func TestOneWitnessIsOfAnotherServer(t *testing.T) {
 	nodes := []*askedProxy{askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.1", false), askedNode("C", "192.0.2.1", false), askedNode("D", "192.0.2.1", false), askedNode("E", "192.0.2.1", false), askedNode("F", "192.0.2.2", true), askedNode("G", "192.0.2.3", true)}
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	asked := ""
 	for _, n := range nodes[1:] {
@@ -228,7 +229,7 @@ func TestOneWitnessIsOfAnotherServer(t *testing.T) {
 // A group whose nodes are all on one server asks the first few as they are.
 func TestWitnessesOfOneServer(t *testing.T) {
 	nodes := []*askedProxy{askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.1", true), askedNode("C", "192.0.2.1", true), askedNode("D", "192.0.2.1", true), askedNode("E", "192.0.2.1", true)}
-	gb, _, d := askedGroup(nodes...)
+	gb, _, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if !nodes[0].dead.Load() || nodes[4].asks.Load() != 0 {
 		t.Fatalf("dead %v, the fifth asked %d times", nodes[0].dead.Load(), nodes[4].asks.Load())
@@ -239,7 +240,7 @@ func TestWitnessesOfOneServer(t *testing.T) {
 // after it: they have nobody asked again.
 func TestNoAskingAboutANodeAlreadyDead(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	a.dead.Store(true)
 	gb.askOf(a, d, false)
 	if a.asks.Load() != 0 || b.asks.Load() != 0 || a.records() != 0 {
@@ -250,7 +251,7 @@ func TestNoAskingAboutANodeAlreadyDead(t *testing.T) {
 // A check of the group that is already running asks about the node itself.
 func TestNoAskingWhileTheGroupIsChecked(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.failedTesting.Store(true)
 	gb.askOf(a, d, false)
 	if a.asks.Load() != 0 || a.dead.Load() {
@@ -269,7 +270,7 @@ func failures(gb *GroupBase) int {
 // failures of those seconds are answered.
 func TestFailedConnectionsWithNobodyAnsweringMarkNothing(t *testing.T) {
 	a, b, c := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", false), askedNode("C", "192.0.2.3", false)
-	gb, provider, d := askedGroup(a, b, c)
+	gb, provider, d := askedGroup(t, a, b, c)
 	gb.failedTimes = 3
 	gb.failedOf(a, time.Now(), d)
 	if a.dead.Load() || b.dead.Load() || c.dead.Load() || a.records()+b.records()+c.records() != 0 {
@@ -291,7 +292,7 @@ func TestFailedConnectionsWithNobodyAnsweringMarkNothing(t *testing.T) {
 // A node whose connections fail beside one that answers is dead.
 func TestFailedConnectionsBesideAnAnsweringNodeMarkTheNodeDead(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.failedOf(a, time.Now(), d)
 	if !a.dead.Load() || b.dead.Load() || provider.checks.Load() != 0 {
 		t.Fatalf("dead: the node %v, the other %v; checks of the group %d", a.dead.Load(), b.dead.Load(), provider.checks.Load())
@@ -303,7 +304,7 @@ func TestFailedConnectionsBesideAnAnsweringNodeMarkTheNodeDead(t *testing.T) {
 // of a silent site, whatever that pause has grown to.
 func TestANodeThatAnswersWhileItsConnectionsFailIsAskedAgainSoon(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	wait := func() time.Duration {
 		gb.silence.mu.Lock()
 		defer gb.silence.mu.Unlock()
@@ -334,7 +335,7 @@ func TestFailedConnectionsThroughADeadNodeCheckTheWholeGroup(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
 	a.dead.Store(true)
 	b.dead.Store(true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.failedOf(a, time.Now(), d)
 	if provider.checks.Load() != 1 || a.asks.Load() != 0 {
 		t.Fatalf("checks of the group %d, the node asked %d times", provider.checks.Load(), a.asks.Load())
@@ -347,7 +348,7 @@ func TestSecondTriesAllRoundLeaveNothingWritten(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
 	a.second.Store(true)
 	b.second.Store(true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if a.records() != 0 || b.records() != 0 {
 		t.Fatalf("written %d and %d, want nothing", a.records(), b.records())
@@ -358,7 +359,7 @@ func TestSecondTriesAllRoundLeaveNothingWritten(t *testing.T) {
 // again; a node that then refuses connections is asked about all the same.
 func TestThePauseOfASilentSiteDoesNotHoldFailedConnections(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if !quiet(gb) {
 		t.Fatal("no pause after a node found alive")
@@ -380,7 +381,7 @@ func TestANewerProbeOfTheNodeStandsOverTheAnswer(t *testing.T) {
 			a.RecordProbe("", &C.ProbeResult{Held: true, Time: time.Now(), Delay: 10, Satisfied: true})
 		})
 	}
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if a.dead.Load() || a.records() != 1 {
 		t.Fatalf("dead %v, records %d: the answer was written over a newer probe", a.dead.Load(), a.records())
@@ -398,7 +399,7 @@ func TestAnAnswerOverANewerProbeIsNoVerdict(t *testing.T) {
 			a.RecordProbe("", &C.ProbeResult{Held: true, Time: time.Now(), Delay: 10, Satisfied: true})
 		})
 	}
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	if b.records() != 0 {
 		t.Fatalf("written to the node beside: %d", b.records())
@@ -412,7 +413,7 @@ func TestAnAnswerOverANewerProbeIsNoVerdict(t *testing.T) {
 // found nothing out: it leaves no pause.
 func TestACheckOfTheGroupThatDidNotStartLeavesNoPause(t *testing.T) {
 	a := askedNode("A", "192.0.2.1", false)
-	gb, provider, d := askedGroup(a)
+	gb, provider, d := askedGroup(t, a)
 	gb.askOf(a, d, false)
 	if provider.checks.Load() != 1 {
 		t.Fatalf("checks of the group: %d", provider.checks.Load())
@@ -461,7 +462,7 @@ func asked(nodes []*askedProxy) string {
 func TestOneWitnessIsOfAnotherKind(t *testing.T) {
 	nodes := []*askedProxy{askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", false), askedNode("C", "192.0.2.3", false), askedNode("D", "192.0.2.4", false), askedNode("E", "192.0.2.5", false), askedNode("F", "192.0.2.6", true)}
 	nodes[5].trojan = true
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if got := asked(nodes[1:]); got != "BCDEF" {
 		t.Fatalf("asked beside the node: %q, want BCDEF", got)
@@ -484,7 +485,7 @@ func TestSilentWitnessesHaveMoreNodesAsked(t *testing.T) {
 		askedNode("J", "192.0.2.1", false),
 	}
 	nodes[9].trojan = true
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	// First: the best (B), one of another kind (J), one of another server
 	// (D). Then: the third server (G) has not been asked.
@@ -510,7 +511,7 @@ func TestNobodyAnsweringAmongTheMoreLeavesNothingWritten(t *testing.T) {
 	for i := 0; i < 14; i++ {
 		nodes = append(nodes, askedNode(string(rune('A'+i)), "192.0.2."+strconv.Itoa(i+1), false))
 	}
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if got := len(asked(nodes[1:])); got != silenceWitnesses+silenceMoreWitnesses {
 		t.Fatalf("asked %d nodes beside the node, want %d", got, silenceWitnesses+silenceMoreWitnesses)
@@ -529,7 +530,7 @@ func TestNobodyAnsweringAmongTheMoreLeavesNothingWritten(t *testing.T) {
 // before they ask again does not grow for it.
 func TestFailedConnectionsThatStartedNoCheckMakeNoWaitLonger(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.failedTesting.Store(true)
 	for i := 0; i < 3; i++ {
 		gb.failedOf(a, time.Now(), d)
@@ -589,7 +590,7 @@ func TestANetworkBackWhileTheMoreAreAskedMarksNothingDead(t *testing.T) {
 			n.answers.Store(true)
 		}
 	}
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	if nodes[4].asks.Load() == 0 {
 		t.Fatal("the more were not asked")
@@ -612,7 +613,7 @@ func TestANetworkBackWhileTheMoreAreAskedMarksNothingDead(t *testing.T) {
 // ones, and they do not have it probed again and again.
 func TestFailedConnectionsOfANodeTheGroupWentToLeaveTheirWait(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.noteAnswer(a, time.Now())
 	time.Sleep(time.Millisecond)
 	gb.failedOf(b, time.Now(), d)
@@ -630,7 +631,7 @@ func TestFailedConnectionsOfANodeTheGroupWentToLeaveTheirWait(t *testing.T) {
 // nothing, and what is known of the node the group is on stays.
 func TestALateFailureOfANodeTheGroupLeftAsksNothing(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	early := time.Now()
 	time.Sleep(time.Millisecond)
 	gb.noteAnswer(b, time.Now())

@@ -64,7 +64,7 @@ func TestASecondTryAfterAWaitForTheTurnKeepsItsWholeTimeout(t *testing.T) {
 	} {
 		t.Run(probe.name, func(t *testing.T) {
 			node := &lateKeptProxy{keptProxy: &keptProxy{askedProxy: askedNode("A", probe.host, true)}, late: 3500 * time.Millisecond}
-			gb, _, d := lookGroup(node)
+			gb, _, d := lookGroup(t, node)
 			gb.testTimeout = 4000
 			bookHost(C.ProbeHost(node.Addr()), C.ProbeReserve)
 			if !probe.run(gb, node, d) {

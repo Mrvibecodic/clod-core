@@ -44,12 +44,12 @@ func (p *keptProxy) retiredAt() []int32 {
 	return append([]int32(nil), p.retired...)
 }
 
-func lookGroup(p C.Proxy, nodes ...*askedProxy) (*GroupBase, *countingProvider, doubt) {
+func lookGroup(t *testing.T, p C.Proxy, nodes ...*askedProxy) (*GroupBase, *countingProvider, doubt) {
 	proxies := []C.Proxy{p}
 	for _, n := range nodes {
 		proxies = append(proxies, n)
 	}
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	provider.proxies = proxies
 	return gb, provider, d
 }
@@ -72,7 +72,7 @@ func sameAsks(got []int32, want ...int32) bool {
 func TestTheNodeInDoubtIsProbedOverFreshConnections(t *testing.T) {
 	p := &keptProxy{askedProxy: askedNode("A", "192.0.2.1", true)}
 	b := askedNode("B", "192.0.2.2", true)
-	gb, _, d := lookGroup(p, b)
+	gb, _, d := lookGroup(t, p, b)
 	gb.askOf(p, d, false)
 	if got := p.retiredAt(); len(got) == 0 || got[0] != 0 {
 		t.Fatalf("set aside after %v probes, want before the first", got)
@@ -85,7 +85,7 @@ func TestFreshConnectionsAreAskedForAgainOnlyAfterARefusal(t *testing.T) {
 	for _, refuses := range []bool{false, true} {
 		p := &keptProxy{askedProxy: askedNode("A", "192.0.2.1", false), refuses: refuses}
 		rest := []*askedProxy{askedNode("B", "192.0.2.2", false), askedNode("C", "192.0.2.3", false), askedNode("D", "192.0.2.4", false), askedNode("E", "192.0.2.5", false)}
-		gb, _, d := lookGroup(p, rest...)
+		gb, _, d := lookGroup(t, p, rest...)
 		gb.askOf(p, d, false)
 		// Each batch probes the node twice; its second try sets them aside
 		// on its own.
@@ -125,7 +125,7 @@ func TestANetworkBackWithinTheFirstLookMarksNothing(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true)
 	answersFrom(a, 3)
 	b.second.Store(true)
-	gb, provider, d := askedGroup(a, b)
+	gb, provider, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	noneDead(t, a, b)
 	if a.asks.Load() < 3 {
@@ -140,7 +140,7 @@ func TestANetworkBackWithinTheFirstLookMarksNothing(t *testing.T) {
 // after one look, and what the witnesses answered is not written.
 func TestASilentNodeBesideSteadyWitnessesIsDeadAtOnce(t *testing.T) {
 	a, b, c := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true), askedNode("C", "192.0.2.3", true)
-	gb, _, d := askedGroup(a, b, c)
+	gb, _, d := askedGroup(t, a, b, c)
 	gb.askOf(a, d, false)
 	if !a.dead.Load() || a.asks.Load() != 2 {
 		t.Fatalf("the node: dead %v, asked %d times, want dead after one look", a.dead.Load(), a.asks.Load())
@@ -154,7 +154,7 @@ func TestASilentNodeBesideSteadyWitnessesIsDeadAtOnce(t *testing.T) {
 func TestASlowWitnessHasTheNodeLookedAtTwice(t *testing.T) {
 	a, b, c := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", true), askedNode("C", "192.0.2.3", true)
 	b.second.Store(true)
-	gb, _, d := askedGroup(a, b, c)
+	gb, _, d := askedGroup(t, a, b, c)
 	gb.askOf(a, d, false)
 	if !a.dead.Load() || a.asks.Load() != 4 {
 		t.Fatalf("the node: dead %v, asked %d times, want dead after two looks", a.dead.Load(), a.asks.Load())
@@ -173,7 +173,7 @@ func TestWitnessesSilentAtBothLooksAreMarkedDead(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		nodes = append(nodes, askedNode(string(rune('A'+i)), "192.0.2."+string(rune('1'+i)), i > 2))
 	}
-	gb, provider, d := askedGroup(nodes...)
+	gb, provider, d := askedGroup(t, nodes...)
 	gb.askOf(nodes[0], d, false)
 	for _, n := range nodes[:3] {
 		if !n.dead.Load() {
@@ -196,7 +196,7 @@ func TestWitnessesSilentAtBothLooksAreMarkedDead(t *testing.T) {
 func TestAWitnessSilentOnceIsNotMarked(t *testing.T) {
 	a, b, c := askedNode("A", "192.0.2.1", false), askedNode("B", "192.0.2.2", false), askedNode("C", "192.0.2.3", true)
 	answersFrom(b, 3)
-	gb, _, d := askedGroup(a, b, c)
+	gb, _, d := askedGroup(t, a, b, c)
 	gb.askOf(a, d, false)
 	if !a.dead.Load() {
 		t.Fatal("the node is not marked dead")
@@ -212,7 +212,7 @@ func TestAWitnessThatAnsweredOverANewConnectionIsNotSteady(t *testing.T) {
 	b := &keptProxy{askedProxy: askedNode("B", "192.0.2.2", true)}
 	b.second.Store(true)
 	c := askedNode("C", "192.0.2.3", true)
-	gb, _, d := askedGroup(a, c)
+	gb, _, d := askedGroup(t, a, c)
 	provider := gb.providers[0].(*countingProvider)
 	provider.proxies = []C.Proxy{a, b, c}
 	// Long enough for the first try to be still hanging when the second,
@@ -233,7 +233,7 @@ func TestAWitnessThatAnsweredOverANewConnectionIsNotSteady(t *testing.T) {
 func TestANodeThatAnswersAtItsSecondTryIsWrittenNothing(t *testing.T) {
 	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
 	a.second.Store(true)
-	gb, _, d := askedGroup(a, b)
+	gb, _, d := askedGroup(t, a, b)
 	gb.askOf(a, d, false)
 	noneDead(t, a, b)
 	if !quiet(gb) {
