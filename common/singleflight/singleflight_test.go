@@ -34,3 +34,23 @@ func TestStoreResult(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, v, "a result is stored")
 }
+
+func TestStoredResultTakenByLaterCalls(t *testing.T) {
+	g := Group[int]{StoreResult: true}
+	later := make(chan struct{})
+	v, err, _ := g.Do("k", func() (int, error) {
+		go func() {
+			defer close(later)
+			for i := 0; i < 2; i++ {
+				v, err, shared := g.Do("k", func() (int, error) { return 2, nil })
+				assert.NoError(t, err)
+				assert.Equal(t, 1, v)
+				assert.True(t, shared)
+			}
+		}()
+		return 1, nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, v)
+	<-later
+}
