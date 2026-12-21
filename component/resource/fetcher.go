@@ -35,6 +35,7 @@ type Fetcher[V any] struct {
 	watcher      *fswatch.Watcher
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
+	preloaded    *preloaded[V]
 }
 
 func (f *Fetcher[V]) Name() string {
@@ -144,7 +145,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 		return lo.Empty[V](), true, nil
 	}
 
-	contents, err := f.parser(buf)
+	contents, err := f.parse(buf, hash)
 	if err != nil {
 		f.backoff.AddAttempt() // add a failed attempt to backoff
 		return lo.Empty[V](), false, err
