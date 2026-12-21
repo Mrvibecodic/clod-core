@@ -86,6 +86,10 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
 
+	if tunnel.Status() == tunnel.Running {
+		preloadRuleProviders(cfg.RuleProviders)
+	}
+
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -343,6 +347,26 @@ func loadProvider[T P.Provider](providers map[string]T) {
 		}
 	}
 
+	eachProvider(providers, load)
+}
+
+type rulePreloader interface {
+	Preload()
+}
+
+// preloadRuleProviders parses the domain and IP sets on the device while the
+// tunnel still takes connections; loadProvider then only puts them in place.
+// Classical sets are left out: their GEOIP, GEOSITE and IP-ASN rules read the
+// geodata settings that the new config has not set yet.
+func preloadRuleProviders(providers map[string]P.RuleProvider) {
+	eachProvider(providers, func(pv P.RuleProvider) {
+		if p, ok := pv.(rulePreloader); ok && pv.Behavior() != P.Classical {
+			p.Preload()
+		}
+	})
+}
+
+func eachProvider[T P.Provider](providers map[string]T, load func(T)) {
 	wg := sync.WaitGroup{}
 	ch := make(chan struct{}, concurrentCount)
 	for _, pv := range providers {
