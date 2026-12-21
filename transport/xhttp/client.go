@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -180,7 +181,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			if err != nil {
 				return nil, err
 			}
-			wrapped, err := wrapTLS(ctx, raw, false)
+			wrapped, err := wrapTLS(tlsC.WithRedial(ctx, "", dialRaw), raw, false)
 			if err != nil {
 				_ = raw.Close()
 				return nil, err
@@ -214,7 +215,13 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				return nil, err
 			}
 			raw = DialTCPUp(ctx, raw)
-			wrapped, err := wrapTLS(ctx, raw, true)
+			wrapped, err := wrapTLS(tlsC.WithRedial(ctx, "", func(ctx context.Context) (net.Conn, error) {
+				raw, err := dialRaw(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return DialTCPUp(ctx, raw), nil
+			}), raw, true)
 			if err != nil {
 				_ = raw.Close()
 				return nil, err

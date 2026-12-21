@@ -273,7 +273,10 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			return pconn, nil
 		}
 
-		conn, err := vmess.StreamTLSConn(ctx, pconn, tlsConfig)
+		redialCtx := tlsC.WithRedial(ctx, "", func(ctx context.Context) (net.Conn, error) {
+			return dialFn(ctx, network, addr)
+		})
+		conn, err := vmess.StreamTLSConn(redialCtx, pconn, tlsConfig)
 		if err != nil {
 			_ = pconn.Close()
 			return nil, err

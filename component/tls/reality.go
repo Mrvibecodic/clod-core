@@ -13,6 +13,8 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strings"
 	"time"
@@ -33,9 +35,43 @@ type RealityConfig struct {
 	ShortID   [RealityMaxShortIDLen]byte
 
 	SupportX25519MLKEM768 bool
+
+	Psk bool
 }
 
 func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {
+	c, err := getRealityConnOnce(ctx, conn, fingerprint, serverName, realityConfig)
+	var failed ticketFailure
+	if err == nil || !errors.As(err, &failed) {
+		return c, err
+	}
+	r := redialFrom(ctx)
+	if r == nil || ctx.Err() != nil {
+		return nil, err
+	}
+	log.Infoln("[REALITY] the server did not take the ticket, dialing again with a full handshake: %v", err)
+	again, err := r.dial(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("REALITY: dialing again after a failed ticket: %w", err)
+	}
+	c, err = getRealityConnOnce(ctx, again, fingerprint, serverName, realityConfig)
+	if err != nil {
+		_ = again.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func getRealityConnOnce(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {
+	var ticketsKey string
+	var session *utls.ClientSessionState
+	asksTickets := realityConfig.Psk && resumesSessions(fingerprint)
+	if asksTickets {
+		ticketsKey = ticketKey(ctx, conn, serverName, realityConfig, fingerprint)
+		if r := redialFrom(ctx); r != nil && r.dial != nil {
+			session = tickets.offer(ticketsKey)
+		}
+	}
 	for retry := 0; ; retry++ {
 		verifier := &realityVerifier{
 			serverName: serverName,
@@ -47,12 +83,28 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 			SessionTicketsDisabled: true,
 			VerifyConnection:       verifier.VerifyConnection,
 		}
+		var cache *connTickets
+		if asksTickets {
+			cache = &connTickets{key: ticketsKey, verifier: verifier, session: session}
+			uConfig.SessionTicketsDisabled = false
+			uConfig.ClientSessionCache = cache
+			uConfig.OmitEmptyPsk = true
+			uConfig.AlwaysIncludePSK = true
+			uConfig.InsecureSkipTimeVerify = true
+		}
 
-		uConn := UClient(conn, uConfig, fingerprint)
+		uConn := uClientOffering(conn, uConfig, fingerprint, session)
 		verifier.UConn = uConn
 		err := uConn.BuildHandshakeState()
 		if err != nil {
 			return nil, err
+		}
+		if session != nil && offeredPSK(uConn) == nil {
+			uConn = UClient(conn, uConfig, fingerprint)
+			verifier.UConn = uConn
+			if err = uConn.BuildHandshakeState(); err != nil {
+				return nil, err
+			}
 		}
 
 		if !realityConfig.SupportX25519MLKEM768 { // for X25519MLKEM768 does not work properly with the old reality server
@@ -74,6 +126,9 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		hello.SessionId[0] = 1
 		hello.SessionId[1] = 8
 		hello.SessionId[2] = 2
+		if asksTickets {
+			hello.SessionId[3] = realityTicketsFlag
+		}
 
 		//log.Debugln("REALITY hello.sessionId[:16]: %v", hello.SessionId[:16])
 
@@ -110,20 +165,45 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		}
 		aesBlock, _ := aes.NewCipher(authKey)
 		aeadCipher, _ := cipher.NewGCM(aesBlock)
-		aeadCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
+		aad := hello.Raw
+		psk := offeredPSK(uConn)
+		if psk != nil {
+			aad = pskAAD(hello.Raw, psk.Binders)
+		}
+		aeadCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], aad)
 		copy(hello.Raw[39:], hello.SessionId)
+		if psk != nil {
+			if err := psk.PatchBuiltHello(hello); err != nil && err != io.EOF {
+				return nil, fmt.Errorf("REALITY: failed to bind the ticket: %w", err)
+			}
+		}
 		//log.Debugln("REALITY hello.sessionId: %v", hello.SessionId)
 		//log.Debugln("REALITY uConn.AuthKey: %v", authKey)
 
+		offered := psk != nil
 		err = uConn.HandshakeContext(ctx)
 		if err != nil {
+			if offered {
+				tickets.fail(ticketsKey)
+				_ = uConn.Close()
+				return nil, ticketFailure{err}
+			}
 			return nil, err
 		}
 
-		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
+		resumed := uConn.ConnectionState().DidResume
+		log.Debugln("REALITY Authentication: %v, AEAD: %T, resumed: %v", verifier.verified, aeadCipher, resumed)
 
 		if !verifier.verified {
+			if offered {
+				tickets.fail(ticketsKey)
+			} else if asksTickets {
+				tickets.clear(ticketsKey)
+			}
 			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
+			if offered {
+				return nil, ticketFailure{errors.New("REALITY: the server answered the ticket with the target's certificate")}
+			}
 			return nil, errors.New("REALITY authentication failed")
 		}
 
@@ -172,6 +252,10 @@ type realityVerifier struct {
 }
 
 func (c *realityVerifier) VerifyConnection(state utls.ConnectionState) error {
+	if state.DidResume {
+		c.verified = true
+		return nil
+	}
 	log.Debugln("REALITY localAddr: %v is using X25519MLKEM768 for TLS' communication: %v", c.RemoteAddr(), c.HandshakeState.ServerHello.ServerShare.Group == utls.X25519MLKEM768)
 	certs := state.PeerCertificates
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {

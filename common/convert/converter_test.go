@@ -283,6 +283,42 @@ func TestConvertsV2RayRealityMLKEM768(t *testing.T) {
 	}
 }
 
+func TestConvertsV2RayRealityPsk(t *testing.T) {
+	const publicKey = "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw"
+	tests := []struct {
+		name, query string
+		want        any
+	}{
+		{"absent", "", nil},
+		{"false", "&psk=false", false},
+		{"zero", "&psk=0", false},
+		{"true", "&psk=true", true},
+		{"invalid", "&psk=invalid", nil},
+	}
+	for _, scheme := range []string{"vless", "vmess"} {
+		for _, tt := range tests {
+			t.Run(scheme+"/"+tt.name, func(t *testing.T) {
+				uri := scheme + "://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443" +
+					"?security=reality&type=tcp&sid=00112233&pbk=" + publicKey + tt.query
+				proxies, err := ConvertsV2Ray([]byte(uri))
+				if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+					return
+				}
+				expected := map[string]any{
+					"public-key": publicKey,
+					"short-id":   "00112233",
+				}
+				if tt.want != nil {
+					expected["psk"] = tt.want
+				}
+				assert.Equal(t, expected, proxies[0]["reality-opts"])
+				_, err = adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			})
+		}
+	}
+}
+
 func TestConvertsV2RayVlessTCPHTTPHeaderType(t *testing.T) {
 	vlessTest := "vless://uuid@example.com:443?security=tls&type=tcp&headerType=http&host=cdn.example.com&path=%2Fedge&method=POST#vless-http"
 
