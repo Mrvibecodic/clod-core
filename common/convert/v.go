@@ -53,6 +53,11 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 				realityOpts["support-x25519mlkem768"] = enabled
 			}
 		}
+		if value := query.Get("psk"); value != "" {
+			if enabled, err := strconv.ParseBool(value); err == nil {
+				realityOpts["psk"] = enabled
+			}
+		}
 		proxy["reality-opts"] = realityOpts
 	}
 
@@ -343,6 +348,9 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 					}
 					if sid, ok := realityAny["shortId"].(string); ok && sid != "" {
 						realityOpts["short-id"] = sid
+					}
+					if psk, ok := realityAny["psk"].(bool); ok {
+						realityOpts["psk"] = psk
 					}
 					if len(realityOpts) > 0 {
 						ds["reality-opts"] = realityOpts

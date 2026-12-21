@@ -412,7 +412,7 @@ func (v *Vmess) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 		safeConnClose(c, err)
 	}(c)
 
-	c, err = v.StreamConnContext(ctx, c, metadata)
+	c, err = v.StreamConnContext(withRealityRedial(ctx, v.realityConfig, v.addr, v.dialContext), c, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
@@ -433,7 +433,7 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		safeConnClose(c, err)
 	}(c)
 
-	c, err = v.StreamConnContext(ctx, c, metadata)
+	c, err = v.StreamConnContext(withRealityRedial(ctx, v.realityConfig, v.addr, v.dialContext), c, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}

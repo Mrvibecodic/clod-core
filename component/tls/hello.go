@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net"
+	"strings"
 
 	"github.com/metacubex/mihomo/log"
 
@@ -45,6 +46,81 @@ func UClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn
 		fingerprint = hello.base
 	}
 	return utls.UClient(c, config, fingerprint)
+}
+
+func fingerprintSpec(fingerprint UClientHelloID) (utls.ClientHelloSpec, error) {
+	if hello, ok := helloUpdates[fingerprint]; ok {
+		spec, err := utls.UTLSIdToSpec(hello.base)
+		if err != nil {
+			return spec, err
+		}
+		hello.update(&spec)
+		return spec, nil
+	}
+	return utls.UTLSIdToSpec(fingerprint)
+}
+
+func uClientOffering(c net.Conn, config *utls.Config, fingerprint UClientHelloID, session *utls.ClientSessionState) *UConn {
+	if fingerprint != helloFirefox156 || session == nil {
+		return UClient(c, config, fingerprint)
+	}
+	name := serverNameExtension(config.ServerName)
+	pskLen, ok := pskExtensionLen(session)
+	if name == "" || !ok {
+		return UClient(c, config, fingerprint)
+	}
+	spec, err := fingerprintSpec(fingerprint)
+	if err == nil {
+		resumeFirefox156(&spec, len(name), pskLen)
+		config.PreferSkipResumptionOnNilExtension = true
+		uConn := utls.UClient(c, config, utls.HelloCustom)
+		if err = uConn.ApplyPreset(&spec); err == nil {
+			return uConn
+		}
+	}
+	log.Debugln("[TLS] %s %s resumption hello: %v", fingerprint.Client, fingerprint.Version, err)
+	return UClient(c, config, fingerprint)
+}
+
+const (
+	nssInnerHelloLen = 117
+	nssServerNamePad = 100
+)
+
+func resumeFirefox156(spec *utls.ClientHelloSpec, serverNameLen, pskLen int) {
+	extensions := make([]utls.TLSExtension, 0, len(spec.Extensions))
+	for _, ext := range spec.Extensions {
+		switch ext := ext.(type) {
+		case utls.ISessionTicketExtension:
+			continue
+		case *utls.GREASEEncryptedClientHelloExtension:
+			inner := nssInnerHelloLen + serverNameLen + pskLen
+			if serverNameLen < nssServerNamePad {
+				inner = nssInnerHelloLen + nssServerNamePad + pskLen
+			}
+			padded := (inner + 31) / 32 * 32
+			if padded > 0xffff/32*32 {
+				padded = 0xffff / 32 * 32
+			}
+			ext.CandidatePayloadLens = []uint16{uint16(padded)}
+		}
+		extensions = append(extensions, ext)
+	}
+	spec.Extensions = extensions
+}
+
+func serverNameExtension(name string) string {
+	host := name
+	if len(host) > 0 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	if i := strings.LastIndex(host, "%"); i > 0 {
+		host = host[:i]
+	}
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	return strings.TrimRight(name, ".")
 }
 
 const extensionTrustAnchors = 0xca34
