@@ -8,12 +8,15 @@ import (
 	"io"
 	"net"
 	stdhttp "net/http"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/transport/vmess"
 
+	"github.com/metacubex/http"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -253,5 +256,69 @@ func TestDownloadBeyondTheWindowsNeverStalls(t *testing.T) {
 	}
 	if limit := 2*message*messages/streamWindowStep + 20; records > limit {
 		t.Fatalf("%d records sent while downloading, want at most %d", records, limit)
+	}
+}
+
+func TestFrameConnLong(t *testing.T) {
+	block := make([]byte, 16384)
+	sent := &sentFrames{}
+	if _, err := newFrameConn(sent).Write(clientFrames(t, func(f *http2.Framer) {
+		f.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block, EndHeaders: true})
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if frame := sent.frames(t)[0].(*http2.HeadersFrame); int(frame.Length) != len(block) || frame.Flags.Has(http2.FlagHeadersPadded) {
+		t.Fatalf("got %v", frame)
+	}
+}
+
+type stuckConn struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *stuckConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type stuckTLSConn struct {
+	*stuckConn
+	raw *stuckConn
+}
+
+func (c *stuckTLSConn) NetConn() net.Conn { return c.raw }
+
+func (c *stuckTLSConn) Close() error {
+	<-c.raw.closed
+	return nil
+}
+
+func TestFrameConnClose(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go io.Copy(io.Discard, server)
+	raw := &stuckConn{Conn: client, closed: make(chan struct{})}
+	transport := &http.Transport{
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return newFrameConn(&stuckTLSConn{raw, raw}), nil
+		},
+		Protocols: new(http.Protocols),
+	}
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.RoundTrip(request)
+	go httputils.CloseTransport(transport)
+	select {
+	case <-raw.closed:
+	case <-time.After(5 * time.Second):
+		raw.Close()
+		t.Fatal("timeout")
 	}
 }
