@@ -12,18 +12,18 @@ import (
 	utls "github.com/metacubex/utls"
 )
 
-type sentRecords struct {
+type sentBytes struct {
 	net.Conn
 	wire []byte
 }
 
-func (c *sentRecords) Write(b []byte) (int, error) {
+func (c *sentBytes) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	c.wire = append(c.wire, b[:n]...)
 	return n, err
 }
 
-func TestRealityUploadsInFullRecordsAtOnce(t *testing.T) {
+func TestRealityWrite(t *testing.T) {
 	target, _ := helloTestServer(t, tls.VersionTLS13)
 	config, key := realityTestConfig(t, false)
 	config.SupportX25519MLKEM768 = true
@@ -59,7 +59,7 @@ func TestRealityUploadsInFullRecordsAtOnce(t *testing.T) {
 	}
 	defer raw.Close()
 	raw.SetDeadline(time.Now().Add(20 * time.Second))
-	sent := &sentRecords{Conn: raw}
+	sent := &sentBytes{Conn: raw}
 	fingerprint, _ := GetFingerprint("chrome")
 	conn, err := GetRealityConn(context.Background(), sent, fingerprint, realityTestServerName, config)
 	if err != nil {
@@ -75,7 +75,7 @@ func TestRealityUploadsInFullRecordsAtOnce(t *testing.T) {
 	for b := sent.wire[start:]; len(b) > 0; {
 		n := int(binary.BigEndian.Uint16(b[3:]))
 		if n != 16384+1+16 {
-			t.Fatalf("a record of %d bytes", n)
+			t.Fatalf("got %d", n)
 		}
 		b = b[5+n:]
 	}

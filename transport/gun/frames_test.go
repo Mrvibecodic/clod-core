@@ -63,7 +63,7 @@ func clientFrames(t *testing.T, write func(*http2.Framer)) []byte {
 	return out.Bytes()
 }
 
-func TestFrameConnHoldsWindowUpdatesUntilAStep(t *testing.T) {
+func TestFrameConn(t *testing.T) {
 	const chunk = 8 << 10
 	input := clientFrames(t, func(f *http2.Framer) {
 		f.WriteSettings(http2.Setting{ID: http2.SettingEnablePush, Val: 0})
@@ -100,21 +100,21 @@ func TestFrameConnHoldsWindowUpdatesUntilAStep(t *testing.T) {
 			}
 		}
 		if others != 3 {
-			t.Fatalf("writes of %d: %d other frames, want the settings, the reset and the data", size, others)
+			t.Fatalf("size %d: got %d", size, others)
 		}
 		if got := updates[0]; len(got) != 3 || got[0] != 1<<30 || got[1] != connWindowStep || got[2] != connWindowStep {
-			t.Fatalf("writes of %d: connection updates %v", size, got)
+			t.Fatalf("size %d: got %v", size, got)
 		}
 		if got := updates[1]; len(got) != 1024*chunk/streamWindowStep || got[0] != streamWindowStep {
-			t.Fatalf("writes of %d: %d stream updates, the first %v", size, len(got), got[0])
+			t.Fatalf("size %d: got %d, %v", size, len(got), got[0])
 		}
 		if got := updates[3]; len(got) != 0 {
-			t.Fatalf("writes of %d: a reset stream kept its held window: %v", size, got)
+			t.Fatalf("size %d: got %v", size, got)
 		}
 	}
 }
 
-func TestFrameConnBoundsHeldStreams(t *testing.T) {
+func TestFrameConnStreams(t *testing.T) {
 	sent := &sentFrames{}
 	conn := newFrameConn(sent)
 	if _, err := conn.Write(clientFrames(t, func(f *http2.Framer) {
@@ -125,16 +125,16 @@ func TestFrameConnBoundsHeldStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(conn.held) > maxHeldWindows {
-		t.Fatalf("%d streams held", len(conn.held))
+		t.Fatalf("got %d", len(conn.held))
 	}
 	for _, frame := range sent.frames(t) {
 		if update, ok := frame.(*http2.WindowUpdateFrame); !ok || update.Increment != 10 {
-			t.Fatalf("frame %v", frame)
+			t.Fatalf("got %v", frame)
 		}
 	}
 }
 
-func TestFrameConnPadsOnlyTheFirstHeaders(t *testing.T) {
+func TestFrameConnRequests(t *testing.T) {
 	var block bytes.Buffer
 	hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":path", Value: "/GunService/Tun"})
 	input := clientFrames(t, func(f *http2.Framer) {
@@ -158,15 +158,15 @@ func TestFrameConnPadsOnlyTheFirstHeaders(t *testing.T) {
 		}
 		frames := sent.frames(t)
 		if len(frames) != 4 {
-			t.Fatalf("%d frames", len(frames))
+			t.Fatalf("got %d", len(frames))
 		}
 		first, second := frames[0].(*http2.HeadersFrame), frames[2].(*http2.HeadersFrame)
 		pad := int(first.Length) - 1 - block.Len()
 		if !first.Flags.Has(http2.FlagHeadersPadded) || !first.HeadersEnded() || pad < minHeadersPadding || pad > maxHeadersPadding {
-			t.Fatalf("first headers %v, padding %d", first, pad)
+			t.Fatalf("got %v, %d", first, pad)
 		}
 		if second.Flags.Has(http2.FlagHeadersPadded) || int(second.Length) != block.Len() {
-			t.Fatalf("second headers %v", second)
+			t.Fatalf("got %v", second)
 		}
 	}
 }
@@ -182,7 +182,7 @@ func (c countingConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func TestDownloadBeyondTheWindowsNeverStalls(t *testing.T) {
+func TestTransportDownload(t *testing.T) {
 	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	if err != nil {
 		t.Fatal(err)
@@ -237,11 +237,11 @@ func TestDownloadBeyondTheWindowsNeverStalls(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("the download stalled")
+		t.Fatal("timeout")
 	}
 	header := <-received
 	if len(header) != 2 || header.Get("Content-Type") != "application/grpc" || header.Get("User-Agent") == "" {
-		t.Fatalf("the server sees headers %v", header)
+		t.Fatalf("got %v", header)
 	}
 	conn.Close()
 	tr.Close()
@@ -255,7 +255,7 @@ func TestDownloadBeyondTheWindowsNeverStalls(t *testing.T) {
 		b = b[n:]
 	}
 	if limit := 2*message*messages/streamWindowStep + 20; records > limit {
-		t.Fatalf("%d records sent while downloading, want at most %d", records, limit)
+		t.Fatalf("got %d, limit %d", records, limit)
 	}
 }
 
