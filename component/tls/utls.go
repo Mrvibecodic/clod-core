@@ -263,6 +263,14 @@ func BuildWebsocketHandshakeState(c *UConn, config *Config) error {
 		config.NextProtos = []string{"http/1.1"}
 		return nil
 	}
+	// Chrome не шлёт ALPS, когда в ALPN только http/1.1
+	c.Extensions = slices.DeleteFunc(c.Extensions, func(extension utls.TLSExtension) bool {
+		switch extension.(type) {
+		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
+			return true
+		}
+		return false
+	})
 	// Iterate over extensions and check for utls.ALPNExtension
 	hasALPNExtension := false
 	for _, extension := range c.Extensions {
