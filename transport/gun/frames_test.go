@@ -534,3 +534,43 @@ func TestFrameConnClose(t *testing.T) {
 		t.Fatal("timeout")
 	}
 }
+
+func TestWindowConn(t *testing.T) {
+	const window = 64 << 10
+	input := clientFrames(t, func(f *http2.Framer) {
+		f.WriteSettings(http2.Setting{ID: http2.SettingEnablePush, Val: 0})
+		f.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte("header"), EndHeaders: true})
+		f.WriteData(1, false, []byte("body"))
+		for i := 0; i < 16; i++ {
+			f.WriteWindowUpdate(1, 1<<10)
+		}
+	})
+	for _, size := range []int{1, 13, len(input)} {
+		sent := &sentFrames{}
+		conn := NewWindowConn(sent, window)
+		for b := input; len(b) > 0; {
+			n := size
+			if n > len(b) {
+				n = len(b)
+			}
+			if written, err := conn.Write(b[:n]); err != nil || written != n {
+				t.Fatalf("write of %d: %d, %v", n, written, err)
+			}
+			b = b[n:]
+		}
+		var updates []uint32
+		for _, frame := range sent.frames(t) {
+			switch f := frame.(type) {
+			case *http2.WindowUpdateFrame:
+				updates = append(updates, f.Increment)
+			case *http2.HeadersFrame:
+				if f.Length != 6 || f.Flags.Has(http2.FlagHeadersPadded) {
+					t.Fatalf("size %d: got %v", size, f)
+				}
+			}
+		}
+		if len(updates) != 4 || updates[0] != window/16 {
+			t.Fatalf("size %d: got %v", size, updates)
+		}
+	}
+}
