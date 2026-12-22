@@ -25,6 +25,7 @@ const (
 	streamWindow     = 4 << 20
 	streamWindowStep = 256 << 10
 	connWindowStep   = 4 << 20
+	DefaultWindow    = streamWindow + streamWindowStep
 	maxHeldWindows   = 1024
 
 	minFirstPadding   = 190
@@ -43,6 +44,8 @@ type frameConn struct {
 	skip    int
 	padding int
 	padded  bool
+	plain   bool
+	step    uint32
 	head    [windowUpdateLen]byte
 	filled  int
 	held    map[uint32]uint32
@@ -57,9 +60,29 @@ func newFrameConn(conn net.Conn) *frameConn {
 	return &frameConn{
 		Conn:    conn,
 		skip:    clientPrefaceLen,
+		step:    streamWindowStep,
 		held:    make(map[uint32]uint32),
 		records: tlsC.NewRecordWriter(conn),
 		short:   make(map[uint32]int),
+	}
+}
+
+// NewWindowConn копит WINDOW_UPDATE и отдаёт их одним кадром на 1/16 окна, но не
+// реже чем на 256 КБ. Остальные кадры проходят без изменений.
+func NewWindowConn(conn net.Conn, window int) net.Conn {
+	if window == 0 {
+		window = streamWindow
+	}
+	step := window / 16
+	if step > streamWindowStep {
+		step = streamWindowStep
+	}
+	return &frameConn{
+		Conn:  conn,
+		plain: true,
+		skip:  clientPrefaceLen,
+		step:  uint32(step),
+		held:  make(map[uint32]uint32),
 	}
 }
 
@@ -135,9 +158,11 @@ func (c *frameConn) frame() {
 		delete(c.held, stream)
 		delete(c.short, stream)
 	case frameData:
-		c.data(stream, length)
+		if !c.plain {
+			c.data(stream, length)
+		}
 	case frameHeaders:
-		if c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
+		if !c.plain && c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
 			least := minHeadersPadding
 			if !c.padded {
 				least = minFirstPadding
@@ -178,7 +203,7 @@ func (c *frameConn) endFrame() {
 }
 
 func (c *frameConn) hold(stream, increment uint32) {
-	step := uint32(streamWindowStep)
+	step := c.step
 	if stream == 0 {
 		step = connWindowStep
 	}

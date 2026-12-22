@@ -316,7 +316,7 @@ func (c *coalescingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		GetConn: func(string) { rt.getConn() },
 		GotConn: func(httptrace.GotConnInfo) { rt.gotConn() },
 	})
-	return c.Transport.RoundTrip(req.WithContext(ctx))
+	return c.Transport.RoundTrip(fitRecords(req.WithContext(ctx)))
 }
 
 func (c *coalescingTransport) dial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {

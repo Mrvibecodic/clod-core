@@ -337,7 +337,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
 			PingTimeout:     0,
 
-			MaxReceiveBufferPerStream: streamWindow + streamWindowStep,
+			MaxReceiveBufferPerStream: DefaultWindow,
 		},
 	}
 

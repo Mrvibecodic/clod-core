@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
 	tlsC "github.com/metacubex/mihomo/component/tls"
+	"github.com/metacubex/mihomo/transport/gun"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -226,7 +227,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				_ = raw.Close()
 				return nil, err
 			}
-			return wrapped, nil
+			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream), nil
 		},
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,
@@ -371,7 +372,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw}
+	conn := &Conn{writer: pw, mtu: maxFrameData}
 
 	// Use gotConn to detect when TCP connection is established, so we can
 	// return the conn immediately without waiting for the HTTP response.
@@ -474,7 +475,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw}
+	conn := &Conn{writer: pw, mtu: maxFrameData}
 
 	sessionID := c.generateSessionID()
 

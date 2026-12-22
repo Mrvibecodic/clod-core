@@ -12,6 +12,7 @@ type Conn struct {
 	writer  io.WriteCloser
 	reader  io.ReadCloser
 	onClose func()
+	mtu     int
 	httputils.NetAddr
 
 	// deadlines
