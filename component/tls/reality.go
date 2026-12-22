@@ -82,6 +82,8 @@ func getRealityConnOnce(ctx context.Context, conn net.Conn, fingerprint UClientH
 			InsecureSkipVerify:     true,
 			SessionTicketsDisabled: true,
 			VerifyConnection:       verifier.VerifyConnection,
+
+			DynamicRecordSizingDisabled: true,
 		}
 		var cache *connTickets
 		if asksTickets {
