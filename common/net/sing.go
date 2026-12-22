@@ -59,7 +59,7 @@ var Pipe = deadline.Pipe
 
 func closeWrite(writer io.Closer) error {
 	if c, ok := common.Cast[network.WriteCloser](writer); ok {
-		return c.CloseWrite()
+		return halfClose(c)
 	}
 	return writer.Close()
 }

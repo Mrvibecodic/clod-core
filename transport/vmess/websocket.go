@@ -369,6 +369,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 				return nil, err
 			}
 			tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
+			tlsC.QuietClose(tlsConn, clientFingerprint)
 			if err = tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
 				return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
 			}

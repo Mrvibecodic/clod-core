@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/randv2"
@@ -46,6 +47,14 @@ func UClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn
 		fingerprint = hello.base
 	}
 	return utls.UClient(c, config, fingerprint)
+}
+
+// QuietClose действует только для отпечатков браузеров на Chromium.
+func QuietClose(conn *UConn, fingerprint UClientHelloID) {
+	switch fingerprint.Client {
+	case utls.HelloChrome_Auto.Client, utls.HelloEdge_Auto.Client, utls.Hello360_Auto.Client, utls.HelloQQ_Auto.Client:
+		N.QuietClose(conn)
+	}
 }
 
 func fingerprintSpec(fingerprint UClientHelloID) (utls.ClientHelloSpec, error) {

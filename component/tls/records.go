@@ -4,8 +4,9 @@ import (
 	"net"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"unsafe"
+
+	N "github.com/metacubex/mihomo/common/net"
 
 	utls "github.com/metacubex/utls"
 )
@@ -20,14 +21,6 @@ type recordHalf struct {
 	sync.Mutex
 	err error
 }
-
-var recordCalls = func() uintptr {
-	calls, ok := reflect.TypeOf((*utls.Conn)(nil)).Elem().FieldByName("activeCall")
-	if !ok || calls.Type != reflect.TypeOf(atomic.Int32{}) {
-		return 0
-	}
-	return calls.Offset
-}()
 
 var recordOut = func() uintptr {
 	out, ok := reflect.TypeOf((*utls.Conn)(nil)).Elem().FieldByName("out")
@@ -54,7 +47,7 @@ type RecordWriter struct {
 
 func NewRecordWriter(conn net.Conn) *RecordWriter {
 	c, ok := conn.(*utls.UConn)
-	if !ok || recordOut == 0 || recordCalls == 0 {
+	if !ok || recordOut == 0 || N.TLSCalls(c.Conn) == nil {
 		return nil
 	}
 	if state := c.ConnectionState(); !state.HandshakeComplete || state.Version != utls.VersionTLS13 {
@@ -67,7 +60,7 @@ func (w *RecordWriter) WriteRecord(b []byte, padding int) (int, error) {
 	if padding <= 0 || len(b) == 0 || len(b)+padding > MaxRecord {
 		return w.conn.Write(b)
 	}
-	calls := (*atomic.Int32)(unsafe.Add(unsafe.Pointer(w.conn), recordCalls))
+	calls := N.TLSCalls(w.conn)
 	for {
 		x := calls.Load()
 		if x&1 != 0 {

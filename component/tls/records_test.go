@@ -7,12 +7,12 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/metacubex/mihomo/component/ca"
+
+	N "github.com/metacubex/mihomo/common/net"
 
 	"github.com/metacubex/tls"
 )
@@ -110,7 +110,7 @@ func TestRecordWriter(t *testing.T) {
 		want = append(want, "plain"...)
 		lengths = append(lengths, 5+1+16)
 	}
-	if got := (*atomic.Int32)(unsafe.Add(unsafe.Pointer(w.conn), recordCalls)).Load(); got != 0 {
+	if got := N.TLSCalls(w.conn).Load(); got != 0 {
 		t.Fatalf("got %d", got)
 	}
 	for b := sent.wire[start:]; len(b) > 0; {
@@ -191,7 +191,7 @@ func TestRecordWriterClose(t *testing.T) {
 		_, err := w.WriteRecord([]byte("stuck"), 10)
 		written <- err
 	}()
-	calls := (*atomic.Int32)(unsafe.Add(unsafe.Pointer(w.conn), recordCalls))
+	calls := N.TLSCalls(w.conn)
 	for i := 0; calls.Load() == 0; i++ {
 		if i > 5000 {
 			t.Fatal("timeout")
