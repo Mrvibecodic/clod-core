@@ -289,7 +289,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 				return nil, fmt.Errorf("http2: unexpected ALPN protocol %s, want %s", p, Http2NextProtoTLS)
 			}
 		}
-		return conn, nil
+		return newFrameConn(conn), nil
 	}
 
 	// use h2c mode to disallow the net/http fallback to http1.1
@@ -312,6 +312,8 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
 			PingTimeout:     0,
+
+			MaxReceiveBufferPerStream: streamWindow + streamWindowStep,
 		},
 	}
 
