@@ -25,6 +25,7 @@ const (
 
 	minHeadersPadding = 190
 	maxHeadersPadding = 255
+	maxPaddedHeaders  = 16384 - 1 - maxHeadersPadding
 )
 
 type frameConn struct {
@@ -40,6 +41,13 @@ type frameConn struct {
 
 func newFrameConn(conn net.Conn) *frameConn {
 	return &frameConn{Conn: conn, skip: clientPrefaceLen, held: make(map[uint32]uint32)}
+}
+
+func (c *frameConn) NetConn() net.Conn {
+	if conn, ok := c.Conn.(interface{ NetConn() net.Conn }); ok {
+		return conn.NetConn()
+	}
+	return nil
 }
 
 func (c *frameConn) Write(b []byte) (int, error) {
@@ -95,7 +103,7 @@ func (c *frameConn) frame() {
 	case frameRSTStream:
 		delete(c.held, stream)
 	case frameHeaders:
-		if !c.padded && c.head[4]&flagPadded == 0 {
+		if !c.padded && c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
 			c.padded = true
 			c.padding = minHeadersPadding + randv2.IntN(maxHeadersPadding-minHeadersPadding+1)
 			c.head[4] |= flagPadded
