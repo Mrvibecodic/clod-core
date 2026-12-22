@@ -123,7 +123,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 {
 		i.RWLock.RLock()
-		if time.Now().Before(i.Expire) {
+		if time.Now().Round(0).Before(i.Expire) {
 			c.Client = i
 			c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
 			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
@@ -198,7 +198,8 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 && seconds > 0 {
 		i.RWLock.Lock()
-		i.Expire = time.Now().Add(time.Duration(seconds) * time.Second)
+		// Без Round(0) срок считался бы по монотонным часам, а они стоят, пока устройство спит.
+		i.Expire = time.Now().Round(0).Add(time.Duration(seconds) * time.Second)
 		i.PfsKey = pfsKey
 		i.Ticket = encryptedTicket[:16]
 		i.RWLock.Unlock()
