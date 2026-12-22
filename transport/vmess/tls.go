@@ -121,6 +121,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			return nil, err
 		}
 		tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
+		tlsC.QuietClose(tlsConn, clientFingerprint)
 		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			return nil, err

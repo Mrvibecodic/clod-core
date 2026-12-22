@@ -116,6 +116,8 @@ func getRealityConnOnce(ctx context.Context, conn net.Conn, fingerprint UClientH
 			}
 		}
 
+		QuietClose(uConn, fingerprint)
+
 		hello := uConn.HandshakeState.Hello
 		rawSessionID := hello.Raw[39 : 39+32] // the location of session ID
 		for i := range rawSessionID {         // https://github.com/golang/go/issues/5373
