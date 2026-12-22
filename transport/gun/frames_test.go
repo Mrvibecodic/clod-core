@@ -3,6 +3,7 @@ package gun
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"io"
@@ -13,10 +14,12 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/httputils"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/transport/vmess"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/sing/common/bufio"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -160,26 +163,37 @@ func TestFrameConnRequests(t *testing.T) {
 		if len(frames) != 4 {
 			t.Fatalf("got %d", len(frames))
 		}
-		first, second := frames[0].(*http2.HeadersFrame), frames[2].(*http2.HeadersFrame)
-		pad := int(first.Length) - 1 - block.Len()
-		if !first.Flags.Has(http2.FlagHeadersPadded) || !first.HeadersEnded() || pad < minHeadersPadding || pad > maxHeadersPadding {
-			t.Fatalf("got %v, %d", first, pad)
-		}
-		if second.Flags.Has(http2.FlagHeadersPadded) || int(second.Length) != block.Len() {
-			t.Fatalf("got %v", second)
+		for i, least := range []int{minFirstPadding, minHeadersPadding} {
+			headers := frames[2*i].(*http2.HeadersFrame)
+			pad := int(headers.Length) - 1 - block.Len()
+			if !headers.Flags.Has(http2.FlagHeadersPadded) || !headers.HeadersEnded() || pad < least || pad > maxHeadersPadding {
+				t.Fatalf("size %d, %d: got %v, %d", size, i, headers, pad)
+			}
 		}
 	}
 }
 
+type sentWire struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (w *sentWire) bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.b)
+}
+
 type countingConn struct {
 	net.Conn
-	writes *[]byte
+	wire *sentWire
 }
 
 func (c countingConn) Write(b []byte) (int, error) {
-	n, err := c.Conn.Write(b)
-	*c.writes = append(*c.writes, b[:n]...)
-	return n, err
+	c.wire.mu.Lock()
+	c.wire.b = append(c.wire.b, b...)
+	c.wire.mu.Unlock()
+	return c.Conn.Write(b)
 }
 
 func TestTransportDownload(t *testing.T) {
@@ -215,7 +229,7 @@ func TestTransportDownload(t *testing.T) {
 	go srv.ServeTLS(ln, "", "")
 	defer srv.Close()
 
-	var wire []byte
+	var wire sentWire
 	tr := NewTransport(func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
 		return countingConn{conn, &wire}, err
@@ -246,7 +260,7 @@ func TestTransportDownload(t *testing.T) {
 	conn.Close()
 	tr.Close()
 	records := 0
-	for b := wire; len(b) >= 5; {
+	for b := wire.bytes(); len(b) >= 5; {
 		n := 5 + int(binary.BigEndian.Uint16(b[3:]))
 		if n > len(b) {
 			break
@@ -269,6 +283,204 @@ func TestFrameConnLong(t *testing.T) {
 	}
 	if frame := sent.frames(t)[0].(*http2.HeadersFrame); int(frame.Length) != len(block) || frame.Flags.Has(http2.FlagHeadersPadded) {
 		t.Fatalf("got %v", frame)
+	}
+}
+
+func TestFrameConnShort(t *testing.T) {
+	conn := newFrameConn(&sentFrames{})
+	write := func(b []byte, want bool) {
+		t.Helper()
+		conn.pad = false
+		conn.out = conn.out[:0]
+		copy(conn.head[:], b)
+		conn.filled = frameHeaderLen
+		conn.frame()
+		conn.skip = 0
+		if conn.pad != want {
+			t.Fatalf("%x: got %v", b, conn.pad)
+		}
+	}
+	data := func(length int, flags byte, stream uint32) []byte {
+		b := binary.BigEndian.AppendUint32([]byte{0, 0, 0, frameData, flags}, stream)
+		putFrameLength(b, length)
+		return b
+	}
+	write(data(0, 0, 1), false)
+	write(data(16375, 0, 1), false)
+	for i := 0; i < paddedRecords; i++ {
+		write(data(100, 0, 1), true)
+	}
+	write(data(100, 0, 1), false)
+	write(data(100, 0, 3), true)
+	write(data(100, flagEndStream, 3), true)
+	if _, ok := conn.short[3]; ok {
+		t.Fatal("got 3")
+	}
+	write([]byte{0, 0, 4, frameRSTStream, 0, 0, 0, 0, 1}, false)
+	if len(conn.short) != 0 {
+		t.Fatalf("got %v", conn.short)
+	}
+	for i := uint32(0); i < 3*maxHeldWindows; i++ {
+		write(data(100, 0, 2*i+1), true)
+	}
+	if len(conn.short) > maxHeldWindows {
+		t.Fatalf("got %d", len(conn.short))
+	}
+}
+
+func startServer(t *testing.T, handler stdhttp.HandlerFunc) string {
+	t.Helper()
+	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair([]byte(cert), []byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &stdhttp.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"h2"}},
+		Handler:   handler,
+	}
+	go srv.ServeTLS(ln, "", "")
+	t.Cleanup(func() { srv.Close() })
+	return ln.Addr().String()
+}
+
+func recordLengths(wire []byte) (lengths []int) {
+	for b := wire; len(b) >= 5; {
+		n := 5 + int(binary.BigEndian.Uint16(b[3:]))
+		if n > len(b) {
+			break
+		}
+		lengths = append(lengths, n)
+		b = b[n:]
+	}
+	return lengths
+}
+
+func startTransport(t *testing.T, size int64, wire *sentWire) (conn net.Conn, finish func()) {
+	t.Helper()
+	received := make(chan error, 1)
+	addr := startServer(t, func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		_, err := io.CopyN(io.Discard, r.Body, size)
+		received <- err
+		io.Copy(io.Discard, r.Body)
+	})
+	tr := NewTransport(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		return countingConn{conn, wire}, err
+	}, &vmess.TLSConfig{Host: "example.com", SkipCertVerify: true, ClientFingerprint: "chrome", NextProtos: []string{"h2"}}, &Config{Host: "example.com"})
+	conn, err := tr.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, func() {
+		t.Helper()
+		select {
+		case err := <-received:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("timeout")
+		}
+		conn.Close()
+		tr.Close()
+	}
+}
+
+type headroomReader struct{ io.Reader }
+
+func (headroomReader) FrontHeadroom() int { return 16 }
+
+func TestTransportUpload(t *testing.T) {
+	const size = 8 << 20
+	for _, test := range []struct {
+		name   string
+		limit  int
+		upload func(net.Conn, io.Reader) error
+	}{
+		{"copy", size/maxHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
+			_, err := bufio.Copy(N.NewExtendedConn(conn), r)
+			return err
+		}},
+		{"headroom", size/maxHunk*9/4 + 40, func(conn net.Conn, r io.Reader) error {
+			_, err := bufio.Copy(N.NewExtendedConn(conn), headroomReader{r})
+			return err
+		}},
+		{"write", size/maxHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
+			b, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			n, err := conn.Write(b)
+			if n != size {
+				t.Errorf("got %d", n)
+			}
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var wire sentWire
+			conn, finish := startTransport(t, size, &wire)
+			if err := test.upload(conn, io.LimitReader(rand.Reader, size)); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+			if records := len(recordLengths(wire.bytes())); records > test.limit {
+				t.Fatalf("got %d, limit %d", records, test.limit)
+			}
+		})
+	}
+}
+
+func TestTransportShort(t *testing.T) {
+	const size, writes = 100, 4 * paddedRecords
+	const least = 5 + 9 + 5 + 1 + 1 + size + 1 + 16
+	var wire sentWire
+	conn, finish := startTransport(t, writes*(size+7), &wire)
+	for i := 0; i < writes; i++ {
+		if _, err := conn.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish()
+	same, longer := 0, 0
+	for _, n := range recordLengths(wire.bytes()) {
+		if n == least {
+			same++
+		} else if n > least && n <= least+maxRecordPadding {
+			longer++
+		}
+	}
+	if same < writes-paddedRecords || same > writes-1 || longer == 0 {
+		t.Fatalf("got %d and %d", same, longer)
+	}
+}
+
+func TestWriterMTU(t *testing.T) {
+	if got := (&Conn{}).WriterMTU(); got != 0 {
+		t.Fatalf("got %d", got)
+	}
+	for _, want := range []int{0, 15000} {
+		tr := NewTransport(func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }, nil, &Config{WriterMTU: want})
+		conn, err := tr.Dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == 0 {
+			want = maxHunk
+		}
+		if got := conn.(*Conn).WriterMTU(); got != want {
+			t.Fatalf("got %d, want %d", got, want)
+		}
+		conn.Close()
+		tr.Close()
 	}
 }
 
