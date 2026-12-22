@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"net"
 
+	tlsC "github.com/metacubex/mihomo/component/tls"
+
 	"github.com/metacubex/randv2"
 )
 
@@ -12,20 +14,28 @@ const (
 	frameHeaderLen   = 9
 	windowUpdateLen  = frameHeaderLen + 4
 
+	frameData         = 0x0
 	frameHeaders      = 0x1
 	frameRSTStream    = 0x3
 	frameWindowUpdate = 0x8
 
-	flagPadded = 0x8
+	flagEndStream = 0x1
+	flagPadded    = 0x8
 
 	streamWindow     = 4 << 20
 	streamWindowStep = 256 << 10
 	connWindowStep   = 4 << 20
 	maxHeldWindows   = 1024
 
-	minHeadersPadding = 190
+	minFirstPadding   = 190
+	minHeadersPadding = 40
 	maxHeadersPadding = 255
 	maxPaddedHeaders  = 16384 - 1 - maxHeadersPadding
+
+	paddedRecords    = 8
+	maxRecordPadding = 255
+
+	maxHunk = tlsC.MaxRecord - frameHeaderLen - 5 - 1 - 2
 )
 
 type frameConn struct {
@@ -37,10 +47,20 @@ type frameConn struct {
 	filled  int
 	held    map[uint32]uint32
 	out     []byte
+
+	records *tlsC.RecordWriter
+	short   map[uint32]int
+	pad     bool
 }
 
 func newFrameConn(conn net.Conn) *frameConn {
-	return &frameConn{Conn: conn, skip: clientPrefaceLen, held: make(map[uint32]uint32)}
+	return &frameConn{
+		Conn:    conn,
+		skip:    clientPrefaceLen,
+		held:    make(map[uint32]uint32),
+		records: tlsC.NewRecordWriter(conn),
+		short:   make(map[uint32]int),
+	}
 }
 
 func (c *frameConn) NetConn() net.Conn {
@@ -84,10 +104,21 @@ func (c *frameConn) Write(b []byte) (int, error) {
 	if len(c.out) == 0 {
 		return total, nil
 	}
-	if _, err := c.Conn.Write(c.out); err != nil {
+	if err := c.send(); err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+func (c *frameConn) send() (err error) {
+	pad := c.pad
+	c.pad = false
+	if pad && c.records != nil && len(c.out)+maxRecordPadding <= tlsC.MaxRecord {
+		_, err = c.records.WriteRecord(c.out, randv2.IntN(maxRecordPadding+1))
+	} else {
+		_, err = c.Conn.Write(c.out)
+	}
+	return
 }
 
 func (c *frameConn) frame() {
@@ -102,10 +133,17 @@ func (c *frameConn) frame() {
 		return
 	case frameRSTStream:
 		delete(c.held, stream)
+		delete(c.short, stream)
+	case frameData:
+		c.data(stream, length)
 	case frameHeaders:
-		if !c.padded && c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
+		if c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
+			least := minHeadersPadding
+			if !c.padded {
+				least = minFirstPadding
+			}
 			c.padded = true
-			c.padding = minHeadersPadding + randv2.IntN(maxHeadersPadding-minHeadersPadding+1)
+			c.padding = least + randv2.IntN(maxHeadersPadding-least+1)
 			c.head[4] |= flagPadded
 			putFrameLength(c.head[:], length+1+c.padding)
 		}
@@ -117,6 +155,19 @@ func (c *frameConn) frame() {
 	c.filled = 0
 	c.skip = length
 	c.endFrame()
+}
+
+func (c *frameConn) data(stream uint32, length int) {
+	if length > 0 && length+maxRecordPadding <= tlsC.MaxRecord && c.short[stream] < paddedRecords {
+		if len(c.short) >= maxHeldWindows {
+			c.short = make(map[uint32]int)
+		}
+		c.short[stream]++
+		c.pad = true
+	}
+	if c.head[4]&flagEndStream != 0 {
+		delete(c.short, stream)
+	}
 }
 
 func (c *frameConn) endFrame() {

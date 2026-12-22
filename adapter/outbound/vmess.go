@@ -34,6 +34,8 @@ import (
 
 var ErrUDPRemoteAddrMismatch = errors.New("udp packet dropped due to mismatched remote address")
 
+const vmessWriterMTU = 14336
+
 type Vmess struct {
 	*Base
 	client *vmess.Client
@@ -611,6 +613,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 			UserAgent:    option.GrpcOpts.GrpcUserAgent,
 			Host:         option.ServerName,
 			PingInterval: option.GrpcOpts.PingInterval,
+			WriterMTU:    vmessWriterMTU,
 		}
 		if option.ServerName == "" {
 			gunConfig.Host = v.addr

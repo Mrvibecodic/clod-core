@@ -52,6 +52,7 @@ type Conn struct {
 	initErr  error
 	reader   io.ReadCloser
 	remain   int
+	mtu      int
 
 	closeMutex sync.Mutex
 	closed     bool
@@ -66,6 +67,7 @@ type Config struct {
 	UserAgent    string
 	Host         string
 	PingInterval int
+	WriterMTU    int
 }
 
 func (g *Conn) initReader() {
@@ -132,6 +134,20 @@ func (g *Conn) read(b []byte) (n int, err error) {
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
+	for g.mtu > 0 && len(b) > maxHunk {
+		if _, err = g.writeHunk(b[:maxHunk]); err != nil {
+			return n, err
+		}
+		n += maxHunk
+		b = b[maxHunk:]
+	}
+	if _, err = g.writeHunk(b); err != nil {
+		return n, err
+	}
+	return n + len(b), nil
+}
+
+func (g *Conn) writeHunk(b []byte) (n int, err error) {
 	dataLen := len(b)
 	varLen := UVarintLen(uint64(dataLen))
 	buf := pool.Get(5 + 1 + varLen + dataLen)
@@ -159,6 +175,10 @@ func (g *Conn) Write(b []byte) (n int, err error) {
 
 func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
+	if g.mtu > 0 && buffer.Len() > maxHunk {
+		_, err := g.Write(buffer.Bytes())
+		return err
+	}
 	dataLen := buffer.Len()
 	varLen := UVarintLen(uint64(dataLen))
 	header := buffer.ExtendHeader(6 + varLen)
@@ -180,6 +200,10 @@ func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	}
 
 	return err
+}
+
+func (g *Conn) WriterMTU() int {
+	return g.mtu
 }
 
 func (g *Conn) FrontHeadroom() int {
@@ -382,6 +406,10 @@ func (t *Transport) Dial() (net.Conn, error) {
 			return response.Body, nil
 		},
 		writer: writer,
+		mtu:    t.cfg.WriterMTU,
+	}
+	if conn.mtu == 0 {
+		conn.mtu = maxHunk
 	}
 
 	t.count.Add(1)
