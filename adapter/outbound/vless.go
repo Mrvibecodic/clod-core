@@ -630,6 +630,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 		if h2ReceiveWindow < 0 || int64(h2ReceiveWindow) > 1<<31-1 {
 			return nil, fmt.Errorf("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
 		}
+		if h2ReceiveWindow == 0 {
+			h2ReceiveWindow = gun.DefaultWindow
+		}
 		var hKeepAlivePeriod time.Duration
 
 		var reuseCfg *xhttp.ReuseConfig
