@@ -185,9 +185,10 @@ func getRealityConnOnce(ctx context.Context, conn net.Conn, fingerprint UClientH
 		//log.Debugln("REALITY uConn.AuthKey: %v", authKey)
 
 		offered := psk != nil
+		started := time.Now()
 		err = uConn.HandshakeContext(ctx)
 		if err != nil {
-			if offered {
+			if offered && ticketRefused(err, time.Since(started)) {
 				tickets.fail(ticketsKey)
 				_ = uConn.Close()
 				return nil, ticketFailure{err}
