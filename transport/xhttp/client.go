@@ -699,6 +699,9 @@ type WaitReadCloser struct {
 	once sync.Once
 	rc   io.ReadCloser
 	err  error
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewWaitReadCloser() *WaitReadCloser {
@@ -737,11 +740,15 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 	return w.rc.Read(b)
 }
 
+// Close закрывает тело один раз: каждое закрытие тела HTTP/2 возвращает в окно
+// соединения всё непрочитанное, и повторные растят окно до паники.
 func (w *WaitReadCloser) Close() error {
 	w.setup(nil, net.ErrClosed)
 	<-w.wait
-	if w.rc != nil {
-		return w.rc.Close()
-	}
-	return nil
+	w.closeOnce.Do(func() {
+		if w.rc != nil {
+			w.closeErr = w.rc.Close()
+		}
+	})
+	return w.closeErr
 }
