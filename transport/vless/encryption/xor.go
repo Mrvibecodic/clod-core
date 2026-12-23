@@ -5,6 +5,8 @@ import (
 	"crypto/cipher"
 	"net"
 
+	N "github.com/metacubex/mihomo/common/net"
+
 	"github.com/metacubex/blake3"
 )
 
@@ -36,6 +38,10 @@ func NewXorConn(conn net.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip int) 
 		InSkip:    inSkip,
 		InHeader:  make([]byte, 0, 5), // important
 	}
+}
+
+func (c *XorConn) CloseWrite() error {
+	return N.CloseWrite(c.Conn)
 }
 
 func (c *XorConn) Write(b []byte) (int, error) {

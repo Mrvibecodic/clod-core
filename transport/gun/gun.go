@@ -245,6 +245,13 @@ func (g *Conn) Close() error {
 	return errors.Join(errorArr...)
 }
 
+func (g *Conn) CloseWrite() error {
+	if closer, ok := g.writer.(io.Closer); ok {
+		return closer.Close()
+	}
+	return g.Close()
+}
+
 func (g *Conn) SetReadDeadline(t time.Time) error  { return g.SetDeadline(t) }
 func (g *Conn) SetWriteDeadline(t time.Time) error { return g.SetDeadline(t) }
 

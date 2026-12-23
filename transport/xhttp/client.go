@@ -372,7 +372,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw, mtu: maxFrameData}
+	conn := &Conn{writer: pw, mtu: maxFrameData, halfClose: true}
 
 	// Use gotConn to detect when TCP connection is established, so we can
 	// return the conn immediately without waiting for the HTTP response.
@@ -475,7 +475,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw, mtu: maxFrameData}
+	conn := &Conn{writer: pw, mtu: maxFrameData, halfClose: true}
 
 	sessionID := c.generateSessionID()
 
