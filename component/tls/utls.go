@@ -76,7 +76,7 @@ var fingerprints = map[string]UClientHelloID{
 	"safari":  utls.HelloSafari_Auto,
 	"ios":     utls.HelloIOS_Auto,
 	"android": utls.HelloAndroid_11_OkHttp,
-	"edge":    utls.HelloEdge_Auto,
+	"edge":    helloEdge159,
 	"360":     utls.Hello360_Auto,
 	"qq":      utls.HelloQQ_Auto,
 	"random":  {},

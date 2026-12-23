@@ -17,6 +17,7 @@ import (
 var (
 	helloChrome155  = UClientHelloID{Client: utls.HelloChrome_133.Client, Version: "155"}
 	helloFirefox156 = UClientHelloID{Client: utls.HelloFirefox_148.Client, Version: "156"}
+	helloEdge159    = UClientHelloID{Client: utls.HelloEdge_Auto.Client, Version: "159"}
 )
 
 type helloUpdate struct {
@@ -27,6 +28,7 @@ type helloUpdate struct {
 var helloUpdates = map[UClientHelloID]helloUpdate{
 	helloChrome155:  {utls.HelloChrome_133, updateChrome155},
 	helloFirefox156: {utls.HelloFirefox_148, updateFirefox156},
+	helloEdge159:    {utls.HelloChrome_133, updateEdge159},
 }
 
 func UClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn {
@@ -147,6 +149,15 @@ var chromeTrustAnchors = func() []byte {
 }()
 
 func updateChrome155(spec *utls.ClientHelloSpec) {
+	updateChromium(spec, &utls.GenericExtension{Id: extensionTrustAnchors, Data: chromeTrustAnchors})
+}
+
+// updateEdge159: Edge отличается от Chrome только тем, что не шлёт trust_anchors.
+func updateEdge159(spec *utls.ClientHelloSpec) {
+	updateChromium(spec)
+}
+
+func updateChromium(spec *utls.ClientHelloSpec, extra ...utls.TLSExtension) {
 	for _, ext := range spec.Extensions {
 		if algorithms, ok := ext.(*utls.SignatureAlgorithmsExtension); ok {
 			grease := utls.SignatureScheme(0x0a0a + 0x1010*randv2.IntN(16))
@@ -156,8 +167,7 @@ func updateChrome155(spec *utls.ClientHelloSpec) {
 			)
 		}
 	}
-	trustAnchors := &utls.GenericExtension{Id: extensionTrustAnchors, Data: chromeTrustAnchors}
-	extensions := slices.Insert(spec.Extensions, len(spec.Extensions)-1, utls.TLSExtension(trustAnchors))
+	extensions := slices.Insert(spec.Extensions, len(spec.Extensions)-1, extra...)
 	randv2.Shuffle(len(extensions)-2, func(i, j int) {
 		extensions[i+1], extensions[j+1] = extensions[j+1], extensions[i+1]
 	})
