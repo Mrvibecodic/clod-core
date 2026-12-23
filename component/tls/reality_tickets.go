@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -145,11 +146,7 @@ func (c *connTickets) Get(string) (*utls.ClientSessionState, bool) {
 }
 
 func (c *connTickets) Put(_ string, session *utls.ClientSessionState) {
-	if session == nil {
-		tickets.clear(c.key)
-		return
-	}
-	if c.verifier.verified {
+	if session != nil && c.verifier.verified {
 		tickets.push(c.key, session)
 	}
 }
@@ -247,3 +244,17 @@ func redialFrom(ctx context.Context) *redial {
 type ticketFailure struct{ error }
 
 func (f ticketFailure) Unwrap() error { return f.error }
+
+const ticketSilence = time.Second
+
+func ticketRefused(err error, waited time.Duration) bool {
+	if errors.Is(err, context.Canceled) {
+		return waited >= ticketSilence
+	}
+	for _, lost := range networkLost {
+		if errors.Is(err, lost) {
+			return false
+		}
+	}
+	return true
+}

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -159,7 +161,7 @@ func openRealitySessionID(t *testing.T, raw []byte, key *ecdh.PrivateKey) []byte
 var chromeGREASEECHLens = []int{42 + 128 + 16, 42 + 160 + 16, 42 + 192 + 16, 42 + 224 + 16}
 
 func sameExtensionLen(name string, id uint16, a, b int) bool {
-	if name == "chrome" && id == 0xfe0d {
+	if name != "firefox" && id == 0xfe0d {
 		return slices.Contains(chromeGREASEECHLens, a) && slices.Contains(chromeGREASEECHLens, b)
 	}
 	return a == b
@@ -227,7 +229,7 @@ func TestRealityHelloOffersTicketAsBrowser(t *testing.T) {
 	if !ok {
 		t.Fatal("no length of pre_shared_key")
 	}
-	for _, name := range []string{"chrome", "firefox"} {
+	for _, name := range []string{"chrome", "firefox", "edge"} {
 		for _, mlkem := range []bool{true, false} {
 			freshTickets(t)
 			config, key := realityTestConfig(t, true)
@@ -247,16 +249,16 @@ func TestRealityHelloOffersTicketAsBrowser(t *testing.T) {
 			if n := 4 + len(hello.extension(t, 0x0029)); n != pskLen {
 				t.Errorf("%s mlkem %v: pre_shared_key %d bytes, want %d", name, mlkem, n, pskLen)
 			}
-			if !isGREASE(ids[0]) && name == "chrome" {
-				t.Errorf("chrome mlkem %v: the hello does not start with GREASE: %04x", mlkem, ids)
+			if !isGREASE(ids[0]) && name != "firefox" {
+				t.Errorf("%s mlkem %v: the hello does not start with GREASE: %04x", name, mlkem, ids)
 			}
 			lensFresh, lens := extensionLens(fresh), extensionLens(hello)
 			delete(lens, 0x0029)
 			switch name {
-			case "chrome":
+			case "chrome", "edge":
 				for id, n := range lensFresh {
 					if !sameExtensionLen(name, id, lens[id], n) {
-						t.Errorf("chrome mlkem %v: extension %#04x is %d bytes, %d in the fresh hello", mlkem, id, lens[id], n)
+						t.Errorf("%s mlkem %v: extension %#04x is %d bytes, %d in the fresh hello", name, mlkem, id, lens[id], n)
 					}
 				}
 			case "firefox":
@@ -415,5 +417,77 @@ func TestUsableTicketIsAnUnexpiredTLS13Session(t *testing.T) {
 	}
 	if usable(expired) {
 		t.Fatal("an expired session is usable")
+	}
+}
+
+type failingConn struct {
+	net.Conn
+	err error
+}
+
+func (c failingConn) Read([]byte) (int, error) {
+	return 0, &net.OpError{Op: "read", Net: "tcp", Err: c.err}
+}
+
+func TestRealityHandshakeErrors(t *testing.T) {
+	session := helloTestTicket(t)
+	fingerprint, _ := GetFingerprint("chrome")
+	for _, test := range []struct {
+		name    string
+		err     error
+		cancel  bool
+		after   time.Duration
+		refused bool
+	}{
+		{name: "cancel", cancel: true},
+		{name: "late cancel", cancel: true, after: ticketSilence + 100*time.Millisecond, refused: true},
+		{name: "network", err: os.NewSyscallError("read", networkLost[0])},
+		{name: "reset", err: os.NewSyscallError("read", syscall.ECONNRESET), refused: true},
+		{name: "timeout", err: os.NewSyscallError("read", syscall.ETIMEDOUT), refused: true},
+		{name: "closed", err: net.ErrClosed, refused: true},
+		{name: "eof", err: io.EOF, refused: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			freshTickets(t)
+			config, _ := realityTestConfig(t, true)
+			key := realityTestTicketKey(t, "chrome", config)
+			tickets.push(key, session)
+			tickets.push(key, session)
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			hello := make(chan struct{})
+			go func() {
+				_, _ = server.Read(make([]byte, 1))
+				close(hello)
+				_, _ = io.Copy(io.Discard, server)
+			}()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := client
+			if test.cancel {
+				go func() {
+					<-hello
+					time.Sleep(test.after)
+					cancel()
+				}()
+			} else {
+				conn = failingConn{client, test.err}
+			}
+			redials := 0
+			ctx = WithRedial(ctx, "stand", func(context.Context) (net.Conn, error) {
+				redials++
+				return nil, errors.New("no redial in this test")
+			})
+			if _, err := GetRealityConn(ctx, conn, fingerprint, realityTestServerName, config); err == nil {
+				t.Fatal("no error")
+			}
+			if left := tickets.offer(key) != nil; left == test.refused {
+				t.Errorf("kept: %v", left)
+			}
+			if (redials == 1) != (test.refused && !test.cancel) {
+				t.Errorf("redials: %d", redials)
+			}
+		})
 	}
 }
