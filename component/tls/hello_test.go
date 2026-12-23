@@ -1,6 +1,7 @@
 package tls
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -106,6 +107,44 @@ func assertUint16s(t *testing.T, what string, got, want []uint16) {
 	t.Helper()
 	if !slices.Equal(got, want) {
 		t.Fatalf("%s\n got %04x\nwant %04x", what, got, want)
+	}
+}
+
+// Edge 159 шлёт то же, что Chrome 155, кроме trust_anchors.
+func TestEdgeHelloIsEdge159(t *testing.T) {
+	for i := 0; i < 16; i++ {
+		edge := builtHello(t, "edge", (*UConn).BuildHandshakeState)
+		chrome := builtHello(t, "chrome", (*UConn).BuildHandshakeState)
+
+		assertUint16s(t, "cipher suites", maskGREASE(edge.ciphers), maskGREASE(chrome.ciphers))
+		ids := edge.ids()
+		if !isGREASE(ids[0]) || !isGREASE(ids[len(ids)-1]) || ids[0] == ids[len(ids)-1] {
+			t.Fatalf("the hello does not start and end with two different GREASE extensions: %04x", ids)
+		}
+		got := slices.Clone(ids[1 : len(ids)-1])
+		slices.Sort(got)
+		assertUint16s(t, "extensions", got, []uint16{
+			0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b,
+			0x0023, 0x002b, 0x002d, 0x0033, 0x44cd, 0xfe0d, 0xff01,
+		})
+		for _, id := range got {
+			switch id {
+			case 0x000a, 0x000d:
+				assertUint16s(t, "values", maskGREASE(uint16s(edge.extension(t, id)[2:])), maskGREASE(uint16s(chrome.extension(t, id)[2:])))
+			case 0x002b:
+				assertUint16s(t, "versions", maskGREASE(uint16s(edge.extension(t, id)[1:])), []uint16{0x0a0a, 0x0304, 0x0303})
+			case 0x0033:
+				assertUint16s(t, "key shares", maskGREASE(edge.keyShares(t)), maskGREASE(chrome.keyShares(t)))
+			case 0xfe0d:
+				if n := len(edge.extension(t, id)); !slices.Contains(chromeGREASEECHLens, n) {
+					t.Fatalf("GREASE ECH of %d bytes", n)
+				}
+			default:
+				if !bytes.Equal(edge.extension(t, id), chrome.extension(t, id)) {
+					t.Fatalf("extension %#04x: %x, chrome %x", id, edge.extension(t, id), chrome.extension(t, id))
+				}
+			}
+		}
 	}
 }
 
@@ -244,7 +283,7 @@ func TestFirefoxGREASEECHKeyIsRandomBytes(t *testing.T) {
 	}
 }
 
-var updatedHellos = []string{"chrome", "firefox"}
+var updatedHellos = []string{"chrome", "firefox", "edge"}
 
 func TestOnlyTheListedHellosAreUpdated(t *testing.T) {
 	for name, fingerprint := range fingerprints {
