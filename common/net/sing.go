@@ -57,7 +57,8 @@ type CountFunc = network.CountFunc
 
 var Pipe = deadline.Pipe
 
-func closeWrite(writer io.Closer) error {
+// CloseWrite заканчивает отправку, а где это невозможно, закрывает соединение целиком.
+func CloseWrite(writer io.Closer) error {
 	if c, ok := common.Cast[network.WriteCloser](writer); ok {
 		return halfClose(c)
 	}
@@ -76,7 +77,7 @@ func Relay(leftConn, rightConn net.Conn) {
 	go func() {
 		_, err := bufio.Copy(leftConn, rightConn)
 		if err == nil {
-			_ = closeWrite(leftConn)
+			_ = CloseWrite(leftConn)
 		} else {
 			_ = leftConn.Close()
 		}
@@ -85,7 +86,7 @@ func Relay(leftConn, rightConn net.Conn) {
 
 	_, err := bufio.Copy(rightConn, leftConn)
 	if err == nil {
-		_ = closeWrite(rightConn)
+		_ = CloseWrite(rightConn)
 	} else {
 		_ = rightConn.Close()
 	}

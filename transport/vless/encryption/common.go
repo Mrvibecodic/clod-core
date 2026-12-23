@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
 
 	"github.com/metacubex/blake3"
@@ -37,6 +38,10 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 		Conn:   conn,
 		UseAES: useAES,
 	}
+}
+
+func (c *CommonConn) CloseWrite() error {
+	return N.CloseWrite(c.Conn)
 }
 
 func (c *CommonConn) Write(b []byte) (int, error) {

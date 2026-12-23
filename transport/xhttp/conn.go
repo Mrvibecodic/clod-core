@@ -13,6 +13,8 @@ type Conn struct {
 	reader  io.ReadCloser
 	onClose func()
 	mtu     int
+	// halfClose — конец отправки виден серверу отдельно от закрытия соединения.
+	halfClose bool
 	httputils.NetAddr
 
 	// deadlines
@@ -34,6 +36,13 @@ func (c *Conn) Close() error {
 		c.onClose()
 	}
 	return errors.Join(err, err2)
+}
+
+func (c *Conn) CloseWrite() error {
+	if !c.halfClose {
+		return c.Close()
+	}
+	return c.writer.Close()
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
