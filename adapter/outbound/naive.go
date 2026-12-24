@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -23,7 +24,10 @@ import (
 
 type Naive struct {
 	*Base
+	config      naiveproxy.Config
+	mu          sync.Mutex
 	client      *naiveproxy.Client
+	closed      bool
 	dialerProxy string
 	uotEnabled  bool
 	uotVersion  uint8
@@ -115,6 +119,7 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	}
 	return &Naive{
 		Base:        base,
+		config:      cfg,
 		client:      client,
 		dialerProxy: option.DialerProxy,
 		uotEnabled:  option.UDPOverTCP,
@@ -123,7 +128,7 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 }
 
 func (n *Naive) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := n.client.DialContext(ctx, "tcp", metadata.RemoteAddress())
+	conn, err := n.currentClient().DialContext(ctx, "tcp", metadata.RemoteAddress())
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +144,7 @@ func (n *Naive) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	target := uot.RequestDestination(n.uotVersion)
-	conn, err := n.client.DialContext(ctx, "tcp", target.String())
+	conn, err := n.currentClient().DialContext(ctx, "tcp", target.String())
 	if err != nil {
 		return nil, err
 	}
@@ -160,4 +165,34 @@ func (n *Naive) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
-func (n *Naive) Close() error { return n.client.Close() }
+func (n *Naive) currentClient() *naiveproxy.Client {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.client
+}
+
+// ResetNetwork closes the sessions of the network the device has left. The
+// library can only close a client for good, so a new one takes its place first.
+func (n *Naive) ResetNetwork() {
+	client, err := naiveproxy.NewClient(n.config)
+	if err != nil {
+		return // the same config has already been accepted by NewNaive
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
+	old := n.client
+	n.client = client
+	n.mu.Unlock()
+	_ = old.Close()
+}
+
+func (n *Naive) Close() error {
+	n.mu.Lock()
+	n.closed = true
+	client := n.client
+	n.mu.Unlock()
+	return client.Close()
+}
