@@ -31,6 +31,7 @@ type ProbeResult struct {
 	Status    int
 	Stage     string
 	Elapsed   time.Duration
+	Conn      string // what ConnNote tells of a failed probe
 }
 
 // OK reports whether the probe counts as a live node.
@@ -54,7 +55,11 @@ func (r *ProbeResult) String() string {
 	if r.Err == nil {
 		return fmt.Sprintf("%s %d за %d мс", r.Stage, r.Status, r.Elapsed.Milliseconds())
 	}
-	return fmt.Sprintf("%s, %d мс: %v", r.Stage, r.Elapsed.Milliseconds(), r.Err)
+	reason := fmt.Sprintf("%s, %d мс: %v", r.Stage, r.Elapsed.Milliseconds(), r.Err)
+	if r.Conn != "" {
+		reason += "; " + r.Conn
+	}
+	return reason
 }
 
 // ProbeRecorder writes held probe results into a node's history.

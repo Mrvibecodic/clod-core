@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -127,6 +128,7 @@ type dialAttempt struct {
 	wrote     chan struct{} // закрыт первой записью в соединение попытки
 	wroteOnce sync.Once
 	resolving atomic.Int32 // dial'ы попытки, которые сейчас ищут адрес сервера
+	stage     *C.ConnStage
 }
 
 // lookup — для dialer.WithResolving: dial попытки ищет адрес сервера.
@@ -142,6 +144,7 @@ func newDialAttempt(stop <-chan struct{}, slot *spareSlot) *dialAttempt {
 func (a *dialAttempt) markUp() {
 	a.upOnce.Do(func() {
 		a.upAt.Store(time.Now().UnixNano())
+		a.stage.Up()
 		close(a.tcpUp)
 	})
 }
@@ -261,6 +264,7 @@ type coalescingTransport struct {
 
 	spares chan struct{} // закрывается в CloseIdleConnections
 	slot   *spareSlot
+	stage  *C.ConnStage
 }
 
 // CloseIdleConnections закрывает и соединения, которые простаивают вне пула
@@ -297,10 +301,14 @@ func CoalesceDials(mk TransportMaker) TransportMaker {
 		if !ok || t.DialTLSContext == nil || t.Protocols == nil || !t.Protocols.UnencryptedHTTP2() {
 			return rt
 		}
-		c := &coalescingTransport{Transport: t, slot: new(spareSlot)}
+		c := &coalescingTransport{Transport: t, slot: new(spareSlot), stage: C.NewConnStage()}
 		dial := t.DialTLSContext
 		t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return c.dial(ctx, dial, network, addr)
+			conn, err := c.dial(ctx, dial, network, addr)
+			if err == nil {
+				c.stage.Ready()
+			}
+			return conn, err
 		}
 		return c
 	}
@@ -437,6 +445,8 @@ func (c *coalescingTransport) lead(ctx context.Context, l *leaderDial, rt *dialR
 		}
 	}()
 	a := newDialAttempt(c.sparesStop(), c.slot)
+	a.stage = c.stage
+	a.stage.Dial()
 	watched := make(chan struct{})
 	go watchAttempt(l.guard, a, coalescedTCPTimeout, coalescedAttemptTimeout, watched)
 	conn, err := l.guard.run(ctx, coalescedDialTimeout, func(ctx context.Context, network, addr string) (net.Conn, error) {

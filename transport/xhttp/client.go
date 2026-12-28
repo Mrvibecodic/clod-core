@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
 	tlsC "github.com/metacubex/mihomo/component/tls"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
 
 	"github.com/metacubex/http"
@@ -350,17 +351,23 @@ type onlyRoundTripper struct {
 	http.RoundTripper
 }
 
-func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
+func (c *Client) getTransport(ctx context.Context) (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
 	uploadTransport = c.makeTransport()
 	downloadTransport = onlyRoundTripper{uploadTransport}
 	if c.makeDownloadTransport != nil {
 		downloadTransport = c.makeDownloadTransport()
+		return
+	}
+	if rt, ok := uploadTransport.(*ReuseTransport); ok {
+		if t, ok := rt.entry.transport.(*coalescingTransport); ok {
+			C.NoteConn(ctx, t.stage)
+		}
 	}
 	return
 }
 
 func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
-	transport, _, err := c.getTransport()
+	transport, _, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +459,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
-	uploadTransport, downloadTransport, err := c.getTransport()
+	uploadTransport, downloadTransport, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +602,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
-	uploadTransport, downloadTransport, err := c.getTransport()
+	uploadTransport, downloadTransport, err := c.getTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
