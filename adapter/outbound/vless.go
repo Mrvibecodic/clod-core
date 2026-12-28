@@ -340,9 +340,13 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 }
 
 func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
+	if v.option.TFO || v.option.DialerProxy != "" {
+		// These connect later than their dial returns.
+		ctx = C.WithoutConnNote(ctx)
+	}
 	switch v.option.Network {
 	case "grpc": // gun transport
-		return v.gunClient.Dial()
+		return v.gunClient.DialContext(ctx)
 	case "xhttp":
 		return v.xhttpClient.Dial(ctx)
 	default:

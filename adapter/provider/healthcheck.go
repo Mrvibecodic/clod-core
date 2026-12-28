@@ -310,6 +310,10 @@ func (hc *HealthCheck) checkOne(p C.Proxy, url, uid string, expectedStatus utils
 	if wasAlive && !p.AliveForTestUrl(url) {
 		tally.noteDown(p.Name(), result)
 	}
+	if hold != nil && outcome == probeStalled {
+		log.Debugln("Health Checked, proxy: %s, url: %s, не ответил, пометка пока прежняя uid: {%s}", p.Name(), url, uid)
+		return
+	}
 	log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
 }
 
@@ -806,6 +810,10 @@ func (hc *HealthCheck) startProbe(p C.Proxy, url string, expectedStatus utils.In
 		}
 		ctx, stop := context.WithDeadline(ctx, deadline)
 		defer stop()
+		var note *C.ConnNote
+		if fresh && p.Type() == C.Vless && keepsConns(p) {
+			ctx, note = C.WithConnNote(ctx)
+		}
 		// A connection that does not watch its deadline keeps its probe running
 		// past it: the probe counts as failed then, or it would hold the node, the
 		// check round and every later probe of the node until the core restarts.
@@ -816,6 +824,7 @@ func (hc *HealthCheck) startProbe(p C.Proxy, url string, expectedStatus utils.In
 				Err:     errProbeStuck,
 				Stage:   C.ProbeStageStuck,
 				Elapsed: time.Since(run.started),
+				Conn:    note.Tell(run.fresh.Load()),
 			})
 		})
 		defer abandon.Stop()
@@ -827,6 +836,9 @@ func (hc *HealthCheck) startProbe(p C.Proxy, url string, expectedStatus utils.In
 			run.fresh.Store(retireConns(p))
 		}
 		_, _ = p.URLTest(ctx, url, expectedStatus)
+		if !held.OK() {
+			held.Conn = note.Tell(run.fresh.Load())
+		}
 	}()
 	return run
 }

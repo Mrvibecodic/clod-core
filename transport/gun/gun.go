@@ -281,6 +281,7 @@ type Transport struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	count     atomic.Int64
+	stage     *C.ConnStage
 }
 
 func (t *Transport) Close() error {
@@ -292,15 +293,19 @@ func (t *Transport) Close() error {
 }
 
 func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Transport {
+	stage := C.NewConnStage()
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
 		defer cancel()
+		stage.Dial()
 		pconn, err := dialFn(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
+		stage.Up()
 
 		if tlsConfig == nil {
+			stage.Ready()
 			return pconn, nil
 		}
 
@@ -312,6 +317,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			_ = pconn.Close()
 			return nil, err
 		}
+		stage.Ready()
 
 		if tlsConfig.ShadowTLS == nil && tlsConfig.Restls == nil && tlsConfig.Reality == nil && tlsConfig.TLSMirror == nil { // shadowtls, restls, reality and tlsmirror don't return the negotiated ALPN
 			state := tlsC.GetTLSConnectionState(conn)
@@ -354,6 +360,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		cfg:       gunCfg,
 		ctx:       ctx,
 		cancel:    cancel,
+		stage:     stage,
 	}
 	return wrap
 }
@@ -456,7 +463,13 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 }
 
 func (c *Client) Dial() (net.Conn, error) {
-	return c.getTransport().Dial()
+	return c.DialContext(context.Background())
+}
+
+func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	transport := c.getTransport()
+	C.NoteConn(ctx, transport.stage)
+	return transport.Dial()
 }
 
 func (c *Client) Close() error {
