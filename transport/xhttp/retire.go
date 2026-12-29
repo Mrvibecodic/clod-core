@@ -10,6 +10,10 @@ import (
 // sessions keep each of them open: past the limit nothing more is set aside.
 const retireLimit = 2
 
+// asideGrace is how long a connection that works stays open after its last
+// session: closing it drops what that session has yet to send.
+var asideGrace = 15 * time.Second
+
 // retireStep is how often a connection set aside is looked at.
 var retireStep = time.Second
 
@@ -18,8 +22,10 @@ var (
 	// retired holds the connections each client (or each pool retired on its
 	// own) has set aside and not yet closed: their number is what counts
 	// toward retireLimit. One is dropped from it at zero, so it does not keep
-	// the client alive.
-	retired = map[any]map[*reuseEntry]struct{}{}
+	// the client alive. The value is true for those of Retire, which alone
+	// count toward its limit: it must not refuse to leave a stuck connection
+	// because of ones that work.
+	retired = map[any]map[*reuseEntry]bool{}
 )
 
 // Retire has the next sessions open over new connections and reports whether
@@ -69,7 +75,7 @@ func retire(owner any, closed <-chan struct{}, pools ...*ReuseManager) bool {
 			}
 		}
 	}
-	if n := len(retired[owner]); len(old) == 0 || (n > 0 && n+busy > retireLimit) {
+	if n := asideLocked(owner, true); len(old) == 0 || (n > 0 && n+busy > retireLimit) {
 		return false
 	}
 	for _, m := range pools {
@@ -77,16 +83,35 @@ func retire(owner any, closed <-chan struct{}, pools ...*ReuseManager) bool {
 			m.entries = make([]*reuseEntry, 0)
 		}
 	}
+	setAsideLocked(owner, true, closed, old)
+	return true
+}
+
+func asideLocked(owner any, stuck bool) (n int) {
+	for _, each := range retired[owner] {
+		if each == stuck {
+			n++
+		}
+	}
+	return n
+}
+
+// setAsideLocked counts the entries, no longer in a pool, as set aside under
+// owner and has each closed when its last session ends. retiredMu is held.
+func setAsideLocked(owner any, stuck bool, closed <-chan struct{}, entries []*reuseEntry) {
 	set := retired[owner]
 	if set == nil {
-		set = map[*reuseEntry]struct{}{}
+		set = map[*reuseEntry]bool{}
 		retired[owner] = set
 	}
-	for _, entry := range old {
-		set[entry] = struct{}{}
+	for _, entry := range entries {
+		set[entry] = stuck
 	}
-	go closeWhenIdle(owner, old, retireStep, closed)
-	return true
+	grace := time.Duration(0)
+	if !stuck {
+		grace = asideGrace
+	}
+	go closeWhenIdle(owner, entries, retireStep, grace, closed)
 }
 
 // release takes connections set aside off the count once they are closed.
@@ -119,9 +144,13 @@ func closeRetired(key any) {
 	}
 }
 
-func closeWhenIdle(owner any, entries []*reuseEntry, step time.Duration, closed <-chan struct{}) {
+func closeWhenIdle(owner any, entries []*reuseEntry, step, grace time.Duration, closed <-chan struct{}) {
 	tick := time.NewTicker(step)
 	defer tick.Stop()
+	busyAt := make(map[*reuseEntry]time.Time, len(entries))
+	for _, entry := range entries {
+		busyAt[entry] = time.Now()
+	}
 	for {
 		var gone, kept []*reuseEntry
 		for _, entry := range entries {
@@ -129,7 +158,9 @@ func closeWhenIdle(owner any, entries []*reuseEntry, step time.Duration, closed 
 				gone = append(gone, entry)
 				continue
 			}
-			if entry.openUsage.Load() == 0 {
+			if entry.openUsage.Load() > 0 {
+				busyAt[entry] = time.Now()
+			} else if time.Since(busyAt[entry]) >= grace {
 				entry.close()
 				gone = append(gone, entry)
 				continue

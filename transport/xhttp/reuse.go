@@ -139,19 +139,17 @@ func (entry *reuseEntry) release() {
 	}
 }
 
+// takesMore reports whether new sessions may still go over the connection.
+func (entry *reuseEntry) takesMore(now time.Time) bool {
+	return !entry.isClosed() && entry.leftRequests.Load() > 0 &&
+		(entry.maxReuseTimes <= 0 || entry.reuseCount.Load() < entry.maxReuseTimes) &&
+		(entry.unreusableAt.IsZero() || !now.After(entry.unreusableAt))
+}
+
 func (m *ReuseManager) pickLocked(now time.Time) *reuseEntry {
 	var best *reuseEntry
 	for _, entry := range m.entries {
-		if entry.isClosed() {
-			continue
-		}
-		if entry.leftRequests.Load() <= 0 {
-			continue
-		}
-		if entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes {
-			continue
-		}
-		if !entry.unreusableAt.IsZero() && now.After(entry.unreusableAt) {
+		if !entry.takesMore(now) {
 			continue
 		}
 		if m.maxConcurrency > 0 && int(entry.openUsage.Load()) >= m.maxConcurrency {
@@ -175,6 +173,12 @@ func (m *ReuseManager) shouldCreateLocked() bool {
 }
 
 func (m *ReuseManager) newEntryLocked(transport http.RoundTripper, now time.Time) *reuseEntry {
+	entry := m.newEntry(transport, now)
+	m.entries = append(m.entries, entry)
+	return entry
+}
+
+func (m *ReuseManager) newEntry(transport http.RoundTripper, now time.Time) *reuseEntry {
 	entry := &reuseEntry{transport: transport}
 
 	if m.hMaxRequestTimes.Max > 0 {
@@ -188,8 +192,6 @@ func (m *ReuseManager) newEntryLocked(transport http.RoundTripper, now time.Time
 	if m.cMaxReuseTimes.Max > 0 {
 		entry.maxReuseTimes = int32(m.cMaxReuseTimes.Rand())
 	}
-
-	m.entries = append(m.entries, entry)
 	return entry
 }
 
@@ -216,10 +218,13 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
 		entry.reuseCount.Add(1)
 	}
 
+	return entry.take()
+}
+
+func (entry *reuseEntry) take() *ReuseTransport {
 	entry.openUsage.Add(1)
 	if entry.leftRequests.Load() > 0 {
 		entry.leftRequests.Add(-1)
 	}
-
 	return &ReuseTransport{entry: entry}
 }

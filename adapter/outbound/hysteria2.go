@@ -33,7 +33,7 @@ type Hysteria2 struct {
 	*Base
 
 	option *Hysteria2Option
-	client *hysteria2.Client
+	conns  *hy2Conns
 }
 
 type Hysteria2Option struct {
@@ -90,31 +90,42 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	client, done, err := h.conns.take(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return NewConn(c, h), nil
+	c, err := client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
+	if err != nil {
+		done()
+		return nil, err
+	}
+	return NewConn(&hy2Stream{Conn: c, done: done}, h), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := h.client.ListenPacket(ctx)
+	client, done, err := h.conns.take(ctx)
 	if err != nil {
 		return nil, err
 	}
+	pc, err := client.ListenPacket(ctx)
+	if err != nil {
+		done()
+		return nil, err
+	}
 	if pc == nil {
+		done()
 		return nil, errors.New("packetConn is nil")
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(&hy2PacketConn{EnhancePacketConn: N.NewEnhancePacketConn(N.NewThreadSafePacketConn(pc)), done: done}, h), nil
 }
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
-	if h.client != nil {
-		return h.client.CloseWithError(errors.New("proxy removed"))
+	if h.conns != nil {
+		return h.conns.closeAll(errors.New("proxy removed"))
 	}
 	return nil
 }
@@ -311,11 +322,16 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		}
 	}
 
-	client, err := hysteria2.NewClient(clientOptions)
+	outbound.conns, err = newHy2Conns(func() (*hysteria2.Client, error) {
+		// NewClient fills in the configs it is given and a dial writes to the
+		// TLS one: two clients at once need their own.
+		options, config := clientOptions, *quicConfig
+		options.QUICConfig, options.TLSConfig = &config, tlsClientConfig.Clone()
+		return hysteria2.NewClient(options)
+	})
 	if err != nil {
 		return nil, err
 	}
-	outbound.client = client
 
 	return outbound, nil
 }

@@ -343,7 +343,12 @@ type onlyRoundTripper struct {
 }
 
 func (c *Client) getTransport(ctx context.Context) (uploadTransport http.RoundTripper, downloadTransport http.RoundTripper, err error) {
-	uploadTransport = c.makeTransport()
+	if uploadTransport, err = c.pinned(ctx); err != nil {
+		return nil, nil, err
+	}
+	if uploadTransport == nil {
+		uploadTransport = c.makeTransport()
+	}
 	downloadTransport = onlyRoundTripper{uploadTransport}
 	if c.makeDownloadTransport != nil {
 		downloadTransport = c.makeDownloadTransport()

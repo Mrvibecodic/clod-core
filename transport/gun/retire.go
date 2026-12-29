@@ -10,6 +10,10 @@ import (
 // streams keep each of them open: past the limit nothing more is set aside.
 const retireLimit = 2
 
+// asideGrace is how long a connection that works stays open after its last
+// stream: closing it drops what that stream has yet to send.
+var asideGrace = 15 * time.Second
+
 // retireStep is how often a connection set aside is looked at.
 var retireStep = time.Second
 
@@ -17,8 +21,10 @@ var (
 	retiredMu sync.Mutex
 	// retired holds the connections each client has set aside and not yet
 	// closed: their number is what counts toward retireLimit. A client is
-	// dropped from it at zero, so it does not keep the client alive.
-	retired = map[*Client]map[*Transport]struct{}{}
+	// dropped from it at zero, so it does not keep the client alive. The value
+	// is true for those of Retire, which alone count toward its limit: it must
+	// not refuse to leave a stuck connection because of ones that work.
+	retired = map[*Client]map[*Transport]bool{}
 )
 
 // Retire has the next streams open over new connections and reports whether
@@ -42,26 +48,45 @@ func (c *Client) Retire() bool {
 			busy++
 		}
 	}
-	if n := len(retired[c]); len(old) == 0 || (n > 0 && n+busy > retireLimit) {
+	if n := asideLocked(c, true); len(old) == 0 || (n > 0 && n+busy > retireLimit) {
 		c.mutex.Unlock()
 		retiredMu.Unlock()
 		return false
 	}
 	c.transports = nil
 	c.mutex.Unlock()
+	c.setAsideLocked(true, old...)
+	retiredMu.Unlock()
+	return true
+}
+
+func asideLocked(c *Client, stuck bool) (n int) {
+	for _, each := range retired[c] {
+		if each == stuck {
+			n++
+		}
+	}
+	return n
+}
+
+// setAsideLocked counts the connections, no longer in the pool, as set aside
+// and has each closed when its last stream ends. retiredMu is held.
+func (c *Client) setAsideLocked(stuck bool, old ...*Transport) {
 	set := retired[c]
 	if set == nil {
-		set = map[*Transport]struct{}{}
+		set = map[*Transport]bool{}
 		retired[c] = set
 	}
 	for _, t := range old {
-		set[t] = struct{}{}
+		set[t] = stuck
 	}
-	retiredMu.Unlock()
-	step := retireStep
+	step, grace := retireStep, time.Duration(0)
+	if !stuck {
+		grace = asideGrace
+	}
 	for _, t := range old {
 		go func(t *Transport) {
-			t.closeWhenIdle(step)
+			t.closeAfterIdle(step, grace)
 			retiredMu.Lock()
 			// Gone already when CloseRetired closed it.
 			if set := retired[c]; set != nil {
@@ -73,7 +98,6 @@ func (c *Client) Retire() bool {
 			retiredMu.Unlock()
 		}(t)
 	}
-	return true
 }
 
 // CloseRetired closes the connections the client has set aside, whatever
@@ -89,13 +113,13 @@ func (c *Client) CloseRetired() {
 	}
 }
 
-// closeWhenIdle looks at the streams once a step and closes the connection
-// that had none twice in a row: a stream that had taken the connection and
-// was yet to open on it is counted by then.
-func (t *Transport) closeWhenIdle(step time.Duration) {
+// closeAfterIdle looks at the streams once a step and closes the connection
+// that had none twice in a row and for grace: a stream that had taken the
+// connection and was yet to open on it is counted by then.
+func (t *Transport) closeAfterIdle(step, grace time.Duration) {
 	tick := time.NewTicker(step)
 	defer tick.Stop()
-	for idle := 0; idle < 2; {
+	for idle := 0; idle < 2 || time.Duration(idle)*step < grace; {
 		select {
 		case <-tick.C:
 		case <-t.ctx.Done():

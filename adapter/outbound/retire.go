@@ -1,5 +1,7 @@
 package outbound
 
+import C "github.com/metacubex/mihomo/constant"
+
 // RetireConns has the node's next streams open over new connections and
 // reports whether it kept any: the streams of now go on over theirs. Nodes
 // that open a connection per stream keep none.
@@ -49,4 +51,41 @@ func (t *Tuic) KeepsConns() bool {
 func (p *autoCloseProxyAdapter) KeepsConns() bool {
 	k, ok := p.ProxyAdapter.(interface{ KeepsConns() bool })
 	return ok && k.KeepsConns()
+}
+
+// SpareConn opens a new connection beside the one the node's streams use, nil
+// if they use none or the node keeps none.
+func (p *autoCloseProxyAdapter) SpareConn() C.SpareConn {
+	if s, ok := p.ProxyAdapter.(interface{ SpareConn() C.SpareConn }); ok {
+		return s.SpareConn()
+	}
+	return nil
+}
+
+func (v *Vless) SpareConn() C.SpareConn {
+	switch {
+	case v.gunClient != nil:
+		return v.gunClient.SpareConn()
+	case v.xhttpClient != nil:
+		return v.xhttpClient.SpareConn()
+	}
+	return nil
+}
+
+func (t *Trojan) SpareConn() C.SpareConn {
+	if t.gunClient == nil {
+		return nil
+	}
+	return t.gunClient.SpareConn()
+}
+
+func (v *Vmess) SpareConn() C.SpareConn {
+	if v.gunClient == nil {
+		return nil
+	}
+	return v.gunClient.SpareConn()
+}
+
+func (h *Hysteria2) SpareConn() C.SpareConn {
+	return h.conns.spareConn()
 }

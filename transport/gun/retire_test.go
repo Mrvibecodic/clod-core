@@ -153,7 +153,7 @@ func TestAStreamOnItsWayToARetiredConnectionOpens(t *testing.T) {
 
 	taken := client.getTransport()
 	const step = 100 * time.Millisecond
-	go taken.closeWhenIdle(step)
+	go taken.closeAfterIdle(step, 0)
 	// Seen without streams once by now.
 	time.Sleep(step + step/2)
 	conn, err := taken.Dial()
