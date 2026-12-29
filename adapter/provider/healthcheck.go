@@ -342,6 +342,9 @@ func (hc *HealthCheck) checkOne(p C.Proxy, url, uid string, expectedStatus utils
 			hold.replay(url)
 		}
 	}
+	if outcome == probePassed && result != nil {
+		comparePaths(p, url, expectedStatus, hc.timeout, result.Delay)
+	}
 	if wasAlive && !p.AliveForTestUrl(url) {
 		tally.noteDown(p.Name(), result)
 	}
@@ -1118,6 +1121,9 @@ func ProbeNode(ctx context.Context, p C.Proxy, url string, expectedStatus utils.
 	wasAlive := p.AliveForTestUrl(url)
 	// The probe needs only a context and a timeout from its health check.
 	outcome, result := (&HealthCheck{ctx: ctx, timeout: timeout}).probe(p, url, expectedStatus)
+	if outcome == probePassed && result != nil {
+		comparePaths(p, url, expectedStatus, timeout, result.Delay)
+	}
 	if wasAlive && outcome != probeCancelled && outcome != probeShared && !p.AliveForTestUrl(url) {
 		// A caller's round has no summary of its own in the core log.
 		log.Warnln("[Проба] %s: перестал отвечать (%s)", p.Name(), probeReason(result))

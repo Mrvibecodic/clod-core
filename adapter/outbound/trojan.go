@@ -210,7 +210,7 @@ func (t *Trojan) writeHeaderContext(ctx context.Context, c net.Conn, metadata *C
 func (t *Trojan) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch t.option.Network {
 	case "grpc": // gun transport
-		return t.gunClient.Dial()
+		return t.gunClient.DialContext(ctx)
 	default:
 	}
 	return t.dialer.DialContext(ctx, "tcp", t.addr)

@@ -467,7 +467,10 @@ func (c *Client) Dial() (net.Conn, error) {
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	transport := c.getTransport()
+	transport := c.pinned(ctx)
+	if transport == nil {
+		transport = c.getTransport()
+	}
 	C.NoteConn(ctx, transport.stage)
 	return transport.Dial()
 }

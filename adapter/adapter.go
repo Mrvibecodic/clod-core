@@ -145,6 +145,9 @@ type Proxy struct {
 	fingerprint string
 	// node — see Node; only the nodes parsed from a config or a provider.
 	node *Node
+
+	pathCheck PathCheck
+	probing   atomic.Int32
 }
 
 // Fingerprint identifies a node by how it connects; see fingerprint. It is
@@ -282,6 +285,8 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
+	p.probing.Add(1)
+	defer p.probing.Add(-1) // after its stream is closed
 	var satisfied bool
 	var status int
 	stage := C.ProbeStageAddress
