@@ -394,3 +394,27 @@ func TestAPacketConnectionFitsBesideAnIdleStreamConnection(t *testing.T) {
 		t.Fatalf("left in the pool: %d and %d, want 0 and 0", pool.tcpClients.Len(), pool.udpClients.Len())
 	}
 }
+
+func TestMovesAreNeverRefusedNorHoldRetireBack(t *testing.T) {
+	pool := &PoolClient{}
+	pool.Move()
+	if setAside(pool) != 0 {
+		t.Fatal("a pool without connections is counted")
+	}
+	for i := 0; i < 5; i++ {
+		c := &countedClient{}
+		c.streams.Store(1)
+		defer c.streams.Store(0)
+		pool.tcpClients.PushFront(c)
+		if i < 4 {
+			pool.udpClients.PushFront(&countedClient{})
+			pool.Move()
+			if pool.tcpClients.Len() != 0 || pool.udpClients.Len() != 0 {
+				t.Fatal("not moved")
+			}
+		}
+	}
+	if !pool.Retire() {
+		t.Fatal("the connections moved from keep the node on a stuck one")
+	}
+}

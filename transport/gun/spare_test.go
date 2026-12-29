@@ -191,3 +191,32 @@ func TestPinOfAnotherClientIsNotMine(t *testing.T) {
 		t.Fatal("a stream went over the connection of another client")
 	}
 }
+
+func TestMovesAreNeverRefusedNorHoldRetireBack(t *testing.T) {
+	s, ctx := newSpareStand(t), context.Background()
+	s.client.Move()
+	if len(retired[s.client]) != 0 {
+		t.Fatal("a client without connections is counted")
+	}
+	var streams []net.Conn
+	for i := 0; i < 4; i++ {
+		streams = append(streams, s.open(t, ctx))
+		s.client.Move()
+	}
+	defer s.open(t, ctx).Close()
+	if s.conns.len() != 5 {
+		t.Fatalf("%d connections, want a new one after every move", s.conns.len())
+	}
+	if !s.client.Retire() {
+		t.Fatal("the connections moved from keep the node on a stuck one")
+	}
+	for i, stream := range streams {
+		if s.conns.at(i).closed.Load() {
+			t.Fatal("a connection was closed under its stream")
+		}
+		_ = stream.Close()
+	}
+	waitFor(t, "the connections moved from stayed open", func() bool {
+		return s.conns.at(0).closed.Load() && s.conns.at(3).closed.Load()
+	})
+}

@@ -25,7 +25,10 @@ var (
 	// retired holds the connections each pool has set aside and not yet
 	// closed: their number is what counts toward retireLimit. A pool is
 	// dropped from it at zero, so it does not keep the pool alive.
-	retired = map[*PoolClient]map[Client]struct{}{}
+	// The value is true for those of Retire, which alone count toward its
+	// limit: it must not refuse to leave a stuck connection because of ones
+	// that work.
+	retired = map[*PoolClient]map[Client]bool{}
 )
 
 // Retire has the next streams and packet sessions open over new connections
@@ -52,23 +55,19 @@ func (t *PoolClient) Retire() bool {
 	defer t.tcpClientsMutex.Unlock()
 	t.udpClientsMutex.Lock()
 	defer t.udpClientsMutex.Unlock()
-	collect := func(clients *list.List[Client]) []Client {
-		var found []Client
-		for it := clients.Front(); it != nil; it = it.Next() {
-			if it.Value != nil {
-				found = append(found, it.Value)
-			}
-		}
-		return found
-	}
-	tcp, udp := collect(&t.tcpClients), collect(&t.udpClients)
+	tcp, udp := pooled(&t.tcpClients), pooled(&t.udpClients)
 	busy := 0
 	for _, client := range tcp {
 		if client.OpenStreams() > 0 {
 			busy++
 		}
 	}
-	n := len(retired[t])
+	n := 0
+	for _, stuck := range retired[t] {
+		if stuck {
+			n++
+		}
+	}
 	if n > 0 && n+busy > retireLimit {
 		return false
 	}
@@ -84,13 +83,45 @@ func (t *PoolClient) Retire() bool {
 	if len(old) == 0 {
 		return false
 	}
+	t.setAsideLocked(true, old)
+	return true
+}
+
+// Move has the next streams and packet sessions open over new connections, the
+// device having left the way the ones of now go. Those work and what runs over
+// them goes on.
+func (t *PoolClient) Move() {
+	retiredMu.Lock()
+	defer retiredMu.Unlock()
+	t.tcpClientsMutex.Lock()
+	defer t.tcpClientsMutex.Unlock()
+	t.udpClientsMutex.Lock()
+	defer t.udpClientsMutex.Unlock()
+	old := append(pooled(&t.tcpClients), pooled(&t.udpClients)...)
+	t.tcpClients.Init()
+	t.udpClients.Init()
+	if len(old) > 0 {
+		t.setAsideLocked(false, old)
+	}
+}
+
+func pooled(clients *list.List[Client]) (found []Client) {
+	for it := clients.Front(); it != nil; it = it.Next() {
+		if it.Value != nil {
+			found = append(found, it.Value)
+		}
+	}
+	return found
+}
+
+func (t *PoolClient) setAsideLocked(stuck bool, old []Client) {
 	set := retired[t]
 	if set == nil {
-		set = map[Client]struct{}{}
+		set = map[Client]bool{}
 		retired[t] = set
 	}
 	for _, client := range old {
-		set[client] = struct{}{}
+		set[client] = stuck
 	}
 	go closeWhenIdle(old, retireStep, retireGrace, func(client Client) {
 		retiredMu.Lock()
@@ -103,7 +134,6 @@ func (t *PoolClient) Retire() bool {
 		}
 		retiredMu.Unlock()
 	})
-	return true
 }
 
 // CloseRetired closes the connections the pool has set aside and leaves none

@@ -60,6 +60,20 @@ func (c *Client) Retire() bool {
 	return true
 }
 
+// Move has the next streams open over new connections, the device having left
+// the way the ones of now go. Those work and their streams go on.
+func (c *Client) Move() {
+	retiredMu.Lock()
+	defer retiredMu.Unlock()
+	c.mutex.Lock()
+	old := c.transports
+	c.transports = nil
+	c.mutex.Unlock()
+	if len(old) > 0 {
+		c.setAsideLocked(false, old...)
+	}
+}
+
 func asideLocked(c *Client, stuck bool) (n int) {
 	for _, each := range retired[c] {
 		if each == stuck {

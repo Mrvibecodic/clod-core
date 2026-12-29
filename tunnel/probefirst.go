@@ -19,6 +19,7 @@ type currentNoder interface {
 func init() {
 	C.SetProbeFirst(currentNodes)
 	C.SetProbeHostOf(probeHostOf)
+	C.SetMoveConns(moveConns)
 }
 
 // probeHostOf follows a probe to its first handshake: a group dials its

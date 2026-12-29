@@ -200,3 +200,30 @@ func TestNoSpareWithoutAPool(t *testing.T) {
 		t.Fatal("a spare connection for a client with a pool of its own for downloads")
 	}
 }
+
+func TestMovesAreNeverRefusedNorHoldRetireBack(t *testing.T) {
+	client, ctx := newSpareClient(t, &ReuseConfig{MaxConnections: "1"}), context.Background()
+	client.Move()
+	seen := map[int64]bool{}
+	var sessions []*ReuseTransport
+	for i := 0; i < 4; i++ {
+		s := session(t, client, ctx)
+		seen[transportID(s)] = true
+		sessions = append(sessions, s)
+		client.Move()
+	}
+	if len(seen) != 4 {
+		t.Fatalf("%d connections, want a new one after every move", len(seen))
+	}
+	defer session(t, client, ctx).Close()
+	if !client.Retire() {
+		t.Fatal("the connections moved from keep the node on a stuck one")
+	}
+	for _, s := range sessions {
+		if s.entry.isClosed() {
+			t.Fatal("a connection was closed under its session")
+		}
+		s.Close()
+		waitClosed(t, s.entry)
+	}
+}

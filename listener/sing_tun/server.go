@@ -372,6 +372,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			}
 			iface.FlushCache()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
+			if defaultInterface != nil {
+				moveConnsTo(defaultInterface.Name)
+			}
 		})
 		err = defaultInterfaceMonitor.Start()
 		if err != nil {

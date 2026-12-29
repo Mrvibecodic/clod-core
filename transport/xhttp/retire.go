@@ -191,6 +191,25 @@ func (c *Client) Retire() bool {
 	return retire(c, c.ctx.Done(), c.uploadManager, c.downloadManager)
 }
 
+// Move has the next sessions open over new connections, the device having left
+// the way the ones of now go. Those work and their sessions go on.
+func (c *Client) Move() {
+	retiredMu.Lock()
+	defer retiredMu.Unlock()
+	for _, m := range []*ReuseManager{c.uploadManager, c.downloadManager} {
+		if m == nil {
+			continue
+		}
+		m.mu.Lock()
+		old := m.entries
+		m.entries = nil
+		m.mu.Unlock()
+		if len(old) > 0 {
+			setAsideLocked(c, false, c.ctx.Done(), old)
+		}
+	}
+}
+
 // CloseRetired closes the connections the client has set aside, whatever
 // sessions they still carry, and leaves none counted. Closing the client does
 // it as well; this is for when the client goes on.
