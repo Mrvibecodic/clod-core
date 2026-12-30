@@ -74,6 +74,20 @@ func (i *ClientInstance) Init(nfsPKeysBytes [][]byte, xorMode, seconds uint32, p
 }
 
 func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
+	return i.handshake(conn, true)
+}
+
+// HandshakeWithRedial is Handshake for a connection that outlives a ticket the
+// server no longer knows: it goes on over one that redial opens.
+func (i *ClientInstance) HandshakeWithRedial(conn net.Conn, redial RedialFunc) (*CommonConn, error) {
+	c, err := i.handshake(conn, true)
+	if err == nil && c.Client != nil {
+		c.early.Store(&earlyData{redial: redial})
+	}
+	return c, err
+}
+
+func (i *ClientInstance) handshake(conn net.Conn, useTicket bool) (*CommonConn, error) {
 	if i.NfsPKeys == nil {
 		return nil, errors.New("uninitialized")
 	}
@@ -121,7 +135,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	}
 	nfsAEAD := NewAEAD(iv, nfsKey, c.UseAES)
 
-	if i.Seconds > 0 {
+	if useTicket && i.Seconds > 0 {
 		i.RWLock.RLock()
 		if time.Now().Round(0).Before(i.Expire) {
 			c.Client = i

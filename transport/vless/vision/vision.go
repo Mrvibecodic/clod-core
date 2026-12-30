@@ -73,7 +73,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
 		case *encryption.CommonConn:
 			//log.Debugln("type *encryption.CommonConn")
 			tlsConn = underlying
-			c.netConn = underlying.Conn
+			c.encryption = underlying
 			t = reflect.TypeOf(underlying).Elem()
 			p = unsafe.Pointer(underlying)
 			break

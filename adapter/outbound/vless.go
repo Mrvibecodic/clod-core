@@ -155,6 +155,14 @@ type XHTTPDownloadSettings struct {
 }
 
 func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
+	c, err = v.streamTransportContext(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	return v.streamConnContext(ctx, c, metadata)
+}
+
+func (v *Vless) streamTransportContext(ctx context.Context, c net.Conn) (_ net.Conn, err error) {
 	switch v.option.Network {
 	case "ws":
 		host, port, _ := net.SplitHostPort(v.addr)
@@ -267,7 +275,19 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		return nil, err
 	}
 
-	return v.streamConnContext(ctx, c, metadata)
+	return c, nil
+}
+
+// redialTransport opens a connection up to where the encryption begins.
+func (v *Vless) redialTransport(ctx context.Context) (_ net.Conn, err error) {
+	c, err := v.dialContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func(c net.Conn) {
+		safeConnClose(c, err)
+	}(c)
+	return v.streamTransportContext(withRealityRedial(ctx, v.realityConfig, v.addr, v.dialContext), c)
 }
 
 func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (conn net.Conn, err error) {
@@ -276,7 +296,7 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		defer done(&err)
 	}
 	if v.encryption != nil {
-		c, err = v.encryption.Handshake(c)
+		c, err = v.encryption.HandshakeWithRedial(c, v.redialTransport)
 		if err != nil {
 			return
 		}
