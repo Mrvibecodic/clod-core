@@ -95,7 +95,7 @@ func TestHy2SpareIsNotTakenAfterTheNodeCloses(t *testing.T) {
 	_, end := hy2Take(t, s, ctx)
 	defer end()
 	spare := s.spareConn()
-	_ = s.closeAll(nil)
+	s.closeAll(nil)
 	if _, _, err := s.take(spare.Kept(ctx)); err == nil {
 		t.Fatal("a comparison dials for a closed node")
 	}
@@ -141,23 +141,53 @@ func TestHy2IdleConnectionStaysForAStreamThatComesBackToIt(t *testing.T) {
 	}
 }
 
-func TestHy2CountsAStreamAcrossAReset(t *testing.T) {
-	s, ctx := newTestHy2Conns(t), context.Background()
-	client, end := hy2Take(t, s, ctx)
-	_ = s.closeAll(nil)
-	if next, endNext := hy2Take(t, s, ctx); next != client {
-		t.Fatal("another client after a reset")
-	} else {
-		endNext()
+// A stream that dials after its connection was closed opens another one, and
+// that one goes with the stream.
+func TestHy2LateStreamLeavesNoConnection(t *testing.T) {
+	node, sockets := newHy2Node(t, Hysteria2Option{})
+	ctx := context.Background()
+	client, end, err := node.conns.take(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if spare := s.spareConn(); spare == nil || !spare.Take() {
-		t.Fatal("not taken")
+	node.conns.closeAll(errors.New("closed"))
+	time.Sleep(100 * time.Millisecond)
+	conn, err := client.DialConn(ctx, M.ParseSocksaddr("192.0.2.1:80"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(4 * hy2AsideGrace)
-	if s.asideNow() != 1 {
-		t.Fatal("the connection was let go under a stream that was dialing at the reset")
-	}
+	sockets.wait(t, "o")
+	_ = conn.Close()
 	end()
+	sockets.wait(t, "x")
+}
+
+// The network is gone while a stream dials: neither the reset nor the next
+// streams wait for that dial.
+func TestHy2ResetDoesNotWaitForADial(t *testing.T) {
+	node, sockets := newHy2Node(t, Hysteria2Option{})
+	sockets.lost.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		if conn, err := node.DialContext(ctx, hy2Target); err == nil {
+			_ = conn.Close()
+		}
+	}()
+	sockets.wait(t, "o")
+	time.Sleep(100 * time.Millisecond)
+	sockets.lost.Store(false)
+	start := time.Now()
+	node.conns.closeAll(errors.New("network changed"))
+	conn := hy2Open(t, node, context.Background())
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the first stream after a reset took %s", took)
+	}
+	_ = conn.Close()
+	<-ended
+	sockets.wait(t, "xo")
 }
 
 // hy2Echo is a Hysteria2 server that sends back what it gets.
@@ -190,11 +220,27 @@ func (hy2Echo) NewError(context.Context, error) {}
 type hy2Sockets struct {
 	mu   sync.Mutex
 	open []*atomic.Bool
+	lost atomic.Bool // sockets opened while set send nothing
 }
 
 type hy2Socket struct {
 	*net.UDPConn
 	open *atomic.Bool
+	lost bool
+}
+
+func (s *hy2Socket) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if s.lost {
+		return len(b), nil
+	}
+	return s.UDPConn.WriteTo(b, addr)
+}
+
+func (s *hy2Socket) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
+	if s.lost {
+		return len(b), len(oob), nil
+	}
+	return s.UDPConn.WriteMsgUDP(b, oob, addr)
 }
 
 func (s *hy2Socket) Close() error {
@@ -216,7 +262,7 @@ func (s *hy2Sockets) ListenPacket(context.Context, string, string, netip.AddrPor
 	s.mu.Lock()
 	s.open = append(s.open, open)
 	s.mu.Unlock()
-	return &hy2Socket{conn, open}, nil
+	return &hy2Socket{conn, open, s.lost.Load()}, nil
 }
 
 func (s *hy2Sockets) state() string {
