@@ -37,7 +37,6 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	silence           silence
-	rechecks          atomic.Int32
 	emptyFallback     C.Proxy
 	// reviveNext is when a dial through a node marked dead may start the next
 	// check, reviveWait the pause after it, reviveAt when the last one
@@ -53,22 +52,16 @@ type GroupBase struct {
 	failedDeadMux   sync.Mutex
 	failedDeadNext  time.Time
 	failedDeadPause time.Duration
-	// recheckOf is the node the group's series of probes follows, nil when
-	// none runs, recheckRestarts how many times in a row its series started
-	// over; see recheck.
-	recheckMux      sync.Mutex
-	recheckOf       C.Proxy
-	recheckRestarts int
+	// series is the group's latest run of probes of a node it left, nil when
+	// none runs; see recheck.
+	recheckMux sync.Mutex
+	series     *series
 	// returned is the node the group last went back to through control
 	// probes, returnedAt when, returnGuardUntil the end of the guard a quick
-	// new leave of it started; see revived.
+	// new leave of it started; see recheck.
 	returned         C.Proxy
 	returnedAt       time.Time
 	returnGuardUntil time.Time
-	// probation is the node the series probationOf found alive and makes
-	// its control probes of; see onProbation.
-	probation   C.Proxy
-	probationOf int32
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex

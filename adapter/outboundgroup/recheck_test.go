@@ -23,7 +23,7 @@ func settle(d time.Duration) { time.Sleep(d) }
 func TestTheNodeLeftIsProbedAfterEachWait(t *testing.T) {
 	a := deadNode("A")
 	gb, _, d := askedGroup(t, a)
-	gb.recheck(a, d, quick)
+	gb.recheck(a, d, quick, recheckControlPauses)
 	settle(3 * time.Second)
 	if got := a.asks.Load(); got != 3 {
 		t.Fatalf("the node was probed %d times, want one after each of the three waits", got)
@@ -38,7 +38,7 @@ func TestTheNodeThatAnswersAgainIsGivenBackToTheGroup(t *testing.T) {
 	var again atomic.Int32
 	d.again = func() { again.Add(1) }
 	a.answers.Store(true)
-	gb.recheck(a, d, quick)
+	gb.recheck(a, d, quick, recheckControlPauses)
 	settle(600 * time.Millisecond)
 	if a.dead.Load() || again.Load() != 1 || a.asks.Load() != 1 {
 		t.Fatalf("dead %v, the choice made anew %d times, probes %d", a.dead.Load(), again.Load(), a.asks.Load())
@@ -52,9 +52,9 @@ func TestOnlyTheLastNodeLeftIsProbed(t *testing.T) {
 	alive := askedNode("C", "192.0.2.3", true)
 	gb, _, d := askedGroup(t, a, b, alive)
 	once := []time.Duration{100 * time.Millisecond}
-	gb.recheck(a, d, once)
-	gb.recheck(alive, d, once)
-	gb.recheck(b, d, once)
+	gb.recheck(a, d, once, recheckControlPauses)
+	gb.recheck(alive, d, once, recheckControlPauses)
+	gb.recheck(b, d, once, recheckControlPauses)
 	settle(1500 * time.Millisecond)
 	if a.asks.Load() != 0 || alive.asks.Load() != 0 || b.asks.Load() != 1 {
 		t.Fatalf("probes: first left %d, alive %d, last left %d", a.asks.Load(), alive.asks.Load(), b.asks.Load())

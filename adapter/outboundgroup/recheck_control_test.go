@@ -100,7 +100,7 @@ func controlsOf(pause time.Duration) []time.Duration {
 func TestCleanControlProbesTakeTheGroupBack(t *testing.T) {
 	a, b := scripted("A", 10, true), scripted("B", 300, true)
 	group := controlGroup(t, a, b)
-	group.recheckEvery(a, group.doubt(a), []time.Duration{50 * time.Millisecond}, controlsOf(200*time.Millisecond), 0)
+	group.recheck(a, group.doubt(a), []time.Duration{50 * time.Millisecond}, controlsOf(200*time.Millisecond))
 	waitFor(t, 2*time.Second, "the series did not find the node alive", func() bool { return a.asks.Load() == 1 })
 	time.Sleep(50 * time.Millisecond)
 	group.fastSingle.Reset()
@@ -125,7 +125,7 @@ func TestAFlappingNodeDoesNotTakeTheGroupBack(t *testing.T) {
 	a, b := scripted("A", 10, script...), scripted("B", 300, true)
 	group := controlGroup(t, a, b)
 	pause := 40 * time.Millisecond
-	group.recheckEvery(a, group.doubt(a), []time.Duration{pause, pause, pause, pause}, controlsOf(pause), 0)
+	group.recheck(a, group.doubt(a), []time.Duration{pause, pause, pause, pause}, controlsOf(pause))
 	// Probes of one host are spaced a quarter of a second apart.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -135,10 +135,10 @@ func TestAFlappingNodeDoesNotTakeTheGroupBack(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if a.asks.Load() < 6 || group.rechecks.Load() < 2 {
-		t.Fatalf("probes %d, series %d: the series did not start over", a.asks.Load(), group.rechecks.Load())
+	if a.asks.Load() < 6 {
+		t.Fatalf("probes %d: the series did not start over", a.asks.Load())
 	}
-	group.rechecks.Add(1)
+	replaceSeries(group.GroupBase)
 }
 
 // A newer series of the group stands: a control probe that fails does not
@@ -146,12 +146,12 @@ func TestAFlappingNodeDoesNotTakeTheGroupBack(t *testing.T) {
 func TestAFailedControlProbeYieldsToANewerSeries(t *testing.T) {
 	a, b := scripted("A", 10, true, false), scripted("B", 300, true)
 	group := controlGroup(t, a, b)
-	group.recheckEvery(a, group.doubt(a), []time.Duration{20 * time.Millisecond}, controlsOf(200*time.Millisecond), 0)
+	group.recheck(a, group.doubt(a), []time.Duration{20 * time.Millisecond}, controlsOf(200*time.Millisecond))
 	waitFor(t, 2*time.Second, "the series did not find the node alive", func() bool { return a.asks.Load() == 1 })
-	group.rechecks.Add(1)
+	replaceSeries(group.GroupBase)
 	time.Sleep(400 * time.Millisecond)
-	if a.asks.Load() != 1 || group.rechecks.Load() != 2 {
-		t.Fatalf("probes %d, series %d", a.asks.Load(), group.rechecks.Load())
+	if node, _ := followed(group.GroupBase); a.asks.Load() != 1 || node != nil {
+		t.Fatalf("probes %d, a series of %v", a.asks.Load(), node)
 	}
 }
 
@@ -165,7 +165,7 @@ func TestFallbackMakesNoControlProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	group.recheckEvery(a, group.doubt(), []time.Duration{20 * time.Millisecond}, controlsOf(50*time.Millisecond), 0)
+	group.recheck(a, group.doubt(), []time.Duration{20 * time.Millisecond}, controlsOf(50*time.Millisecond))
 	waitFor(t, 2*time.Second, "the series did not find the node alive", func() bool { return !a.dead.Load() })
 	time.Sleep(300 * time.Millisecond)
 	if got := a.asks.Load(); got != 1 {
@@ -190,7 +190,7 @@ func TestAFlappingNodeHasItsSeriesStartOverThreeTimesAtMost(t *testing.T) {
 	d := group.doubt(a)
 	// A turn and a control probe for the series and for each start over.
 	want := int32(2 * (1 + recheckRestarts))
-	group.recheckEvery(a, d, []time.Duration{pause, pause}, controlsOf(pause), 0)
+	group.recheck(a, d, []time.Duration{pause, pause}, controlsOf(pause))
 	ended := func() bool { node, _ := followed(group.GroupBase); return node == nil }
 	waitFor(t, 5*time.Second, "the series of the flapping node did not end", ended)
 	time.Sleep(time.Second)
@@ -198,7 +198,7 @@ func TestAFlappingNodeHasItsSeriesStartOverThreeTimesAtMost(t *testing.T) {
 		t.Fatalf("the node was probed %d times, want %d", got, want)
 	}
 	// A leave starts a series of its own, not one in place of another.
-	group.recheckEvery(a, d, []time.Duration{pause, pause}, controlsOf(pause), 0)
+	group.recheck(a, d, []time.Duration{pause, pause}, controlsOf(pause))
 	waitFor(t, 5*time.Second, "a new leave did not start the count anew", func() bool { return a.asks.Load() == 2*want && ended() })
 	time.Sleep(time.Second)
 	if got := a.asks.Load(); got != 2*want {
@@ -240,7 +240,7 @@ func TestControlProbesWithASoftFailureLeaveTheChoiceAlone(t *testing.T) {
 		var agains atomic.Int32
 		d := group.doubt(node)
 		d.again = func() { agains.Add(1) }
-		group.recheckEvery(node, d, []time.Duration{10 * time.Millisecond}, controlsOf(10*time.Millisecond), 0)
+		group.recheck(node, d, []time.Duration{10 * time.Millisecond}, controlsOf(10*time.Millisecond))
 		waitFor(t, 3*time.Second, "the series did not end", func() bool { n, _ := followed(group.GroupBase); return n == nil })
 		if got := a.asks.Load(); got != 1+int32(len(recheckControlPauses)) {
 			t.Fatalf("soft %t: the node was probed %d times", soft, got)
@@ -262,7 +262,7 @@ func TestANodeThatDiesBeforeTheLastControlProbeIsNotGoneBackTo(t *testing.T) {
 	var agains atomic.Int32
 	d := group.doubt(a)
 	d.again = func() { agains.Add(1) }
-	group.recheckEvery(a, d, []time.Duration{10 * time.Millisecond, time.Hour}, controlsOf(10*time.Millisecond), 0)
+	group.recheck(a, d, []time.Duration{10 * time.Millisecond, time.Hour}, controlsOf(10*time.Millisecond))
 	want := 1 + int32(len(recheckControlPauses))
 	waitFor(t, 3*time.Second, "the control probes did not run", func() bool { return a.asks.Load() == want })
 	time.Sleep(300 * time.Millisecond)
@@ -288,11 +288,11 @@ func TestANodeThatFailedItsReturnGetsNoControlProbesForAWhile(t *testing.T) {
 	leave := func() {
 		a.record(0)
 		group.noteLeave(a)
-		group.recheckEvery(a, d, []time.Duration{pause}, controlsOf(pause), 0)
+		group.recheck(a, d, []time.Duration{pause}, controlsOf(pause))
 	}
 
 	// It passes all the control probes: the group goes back to it once.
-	group.recheckEvery(a, d, []time.Duration{pause}, controlsOf(pause), 0)
+	group.recheck(a, d, []time.Duration{pause}, controlsOf(pause))
 	waitFor(t, 3*time.Second, "the series did not end", ended)
 	if a.asks.Load() != 1+controls || agains.Load() != 1 {
 		t.Fatalf("probes %d, choices anew %d, want %d and 1", a.asks.Load(), agains.Load(), 1+controls)
@@ -372,7 +372,7 @@ func TestANodeDown20sUp40sIsNotGoneBackToWhileItFlaps(t *testing.T) {
 		mu.Unlock()
 	}
 	time.Sleep(10 * unit)
-	group.recheckEvery(node, d, scale(recheckPauses), scale(recheckControlPauses), 0)
+	group.recheck(node, d, scale(recheckPauses), scale(recheckControlPauses))
 	time.Sleep(260 * unit)
 	mu.Lock()
 	defer mu.Unlock()
@@ -389,7 +389,7 @@ func onProbationGroup(t *testing.T) (*URLTest, *scriptedNode, *scriptedNode) {
 	a, b := scripted("A", 10, true), scripted("B", 300, true)
 	group := controlGroup(t, a, b)
 	endSeries(t, group.GroupBase)
-	group.recheckEvery(a, group.doubt(a), []time.Duration{10 * time.Millisecond}, controlsOf(time.Minute), 0)
+	group.recheck(a, group.doubt(a), []time.Duration{10 * time.Millisecond}, controlsOf(time.Minute))
 	waitFor(t, 3*time.Second, "the node was not put on probation", func() bool { return group.onProbation() == C.Proxy(a) })
 	a.record(10, 10)
 	return group, a, b
@@ -433,7 +433,7 @@ func TestAPinnedNodeOnProbationIsTakenBack(t *testing.T) {
 // A newer series of the group ends the probation of the old one's node.
 func TestANewerSeriesEndsTheProbation(t *testing.T) {
 	group, a, _ := onProbationGroup(t)
-	group.rechecks.Add(1)
+	replaceSeries(group.GroupBase)
 	if group.onProbation() != nil {
 		t.Fatal("the probation outlived its series")
 	}
@@ -481,7 +481,7 @@ func TestAFlappingNodeIsLeftOnceAndGoneBackToOnce(t *testing.T) {
 			on = got
 			if got == C.Proxy(b) {
 				// The series of the leave, at the pattern's pace.
-				group.recheckEvery(node, group.doubt(node), scale(recheckPauses), scale(recheckControlPauses), 0)
+				group.recheck(node, group.doubt(node), scale(recheckPauses), scale(recheckControlPauses))
 			}
 		}
 		time.Sleep(unit / 5)

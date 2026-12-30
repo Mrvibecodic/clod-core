@@ -404,7 +404,7 @@ func TestAnAnswerOverANewerProbeIsNoVerdict(t *testing.T) {
 	if b.records() != 0 {
 		t.Fatalf("written to the node beside: %d", b.records())
 	}
-	if gb.rechecks.Load() != 0 {
+	if rechecked(gb) {
 		t.Fatal("the node was taken for one the group left")
 	}
 }
@@ -498,7 +498,7 @@ func TestSilentWitnessesHaveMoreNodesAsked(t *testing.T) {
 	if nodes[6].records() != 0 || provider.checks.Load() != 0 {
 		t.Fatalf("the answer was written %d times, the whole group checked %d times", nodes[6].records(), provider.checks.Load())
 	}
-	if gb.rechecks.Load() != 1 {
+	if !rechecked(gb) {
 		t.Fatal("the node the group left is not probed again")
 	}
 }
@@ -600,7 +600,7 @@ func TestANetworkBackWhileTheMoreAreAskedMarksNothingDead(t *testing.T) {
 			t.Fatalf("%s is marked dead for the silence of a network that is back", n.name)
 		}
 	}
-	if gb.rechecks.Load() != 0 || provider.checks.Load() != 0 {
+	if rechecked(gb) || provider.checks.Load() != 0 {
 		t.Fatal("the group left its node, or was checked whole")
 	}
 	if nodes[0].records() != 0 {

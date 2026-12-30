@@ -7,18 +7,32 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
-// followed is the node the group's series of probes follows and how many
-// series have started.
-func followed(gb *GroupBase) (C.Proxy, int32) {
+// followed is the group's series of probes and the node it follows.
+func followed(gb *GroupBase) (C.Proxy, *series) {
 	gb.recheckMux.Lock()
 	defer gb.recheckMux.Unlock()
-	return gb.recheckOf, gb.rechecks.Load()
+	if gb.series == nil {
+		return nil, nil
+	}
+	return gb.series.node, gb.series
+}
+
+func rechecked(gb *GroupBase) bool {
+	_, series := followed(gb)
+	return series != nil
+}
+
+// replaceSeries stands for a newer series of the group.
+func replaceSeries(gb *GroupBase) {
+	gb.recheckMux.Lock()
+	defer gb.recheckMux.Unlock()
+	gb.series = &series{}
 }
 
 // The series sleeps for seconds: a newer one ends it before it probes the
 // nodes of a test that is over.
 func endSeries(t *testing.T, gb *GroupBase) {
-	t.Cleanup(func() { gb.rechecks.Add(1) })
+	t.Cleanup(func() { replaceSeries(gb) })
 }
 
 // A url-test group that leaves a node because the node is dead has it probed
@@ -29,7 +43,7 @@ func TestURLTestHasTheDeadNodeItLeftProbedAgain(t *testing.T) {
 	group, _ := measuredGroup(t, []C.Proxy{a, b})
 	endSeries(t, group.GroupBase)
 	group.fast(false)
-	if node, series := followed(group.GroupBase); node != nil || series != 0 {
+	if node, series := followed(group.GroupBase); node != nil || series != nil {
 		t.Fatal("a series started with no node left")
 	}
 	// The scheduled check marks A dead.
@@ -39,8 +53,8 @@ func TestURLTestHasTheDeadNodeItLeftProbedAgain(t *testing.T) {
 	}
 	group.fastSingle.Reset()
 	group.fast(false)
-	if node, series := followed(group.GroupBase); node != C.Proxy(a) || series != 1 {
-		t.Fatalf("series %d of %v, want one of A", series, node)
+	if node, _ := followed(group.GroupBase); node != C.Proxy(a) {
+		t.Fatalf("a series of %v, want one of A", node)
 	}
 }
 
@@ -54,9 +68,10 @@ func TestTheLeaveAfterACheckStartsNoSecondSeries(t *testing.T) {
 	group.fast(false)
 	a.alive, a.delay = false, 0xffff
 	group.leftDead(a, group.doubt(a))
+	_, first := followed(group.GroupBase)
 	group.fast(false)
-	if node, series := followed(group.GroupBase); node != C.Proxy(a) || series != 1 {
-		t.Fatalf("series %d of %v, want one of A", series, node)
+	if node, series := followed(group.GroupBase); node != C.Proxy(a) || series != first {
+		t.Fatalf("a second series, of %v", node)
 	}
 }
 
@@ -71,7 +86,7 @@ func TestURLTestStartsNoSeriesWithEveryNodeDead(t *testing.T) {
 	b.alive, b.delay = false, 0xffff
 	group.fastSingle.Reset()
 	group.fast(false)
-	if _, series := followed(group.GroupBase); series != 0 {
+	if _, series := followed(group.GroupBase); series != nil {
 		t.Fatal("a series started though the group went nowhere")
 	}
 }
@@ -96,14 +111,15 @@ func TestFallbackHasTheDeadNodeItLeftProbedAgain(t *testing.T) {
 			t.Fatalf("chosen %s, want B", got.Name())
 		}
 	}
-	if node, series := followed(group.GroupBase); node != C.Proxy(a) || series != 1 {
-		t.Fatalf("series %d of %v, want one of A", series, node)
+	node, first := followed(group.GroupBase)
+	if node != C.Proxy(a) {
+		t.Fatalf("a series of %v, want one of A", node)
 	}
 	a.alive = true
 	if got := group.findAliveProxy(false); got != C.Proxy(a) {
 		t.Fatalf("chosen %s after A answered, want A", got.Name())
 	}
-	if _, series := followed(group.GroupBase); series != 1 {
+	if _, series := followed(group.GroupBase); series != first {
 		t.Fatal("moving back to an alive node started a series")
 	}
 }
