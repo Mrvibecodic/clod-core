@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -341,8 +340,15 @@ type PacketSender interface {
 	RestoreReadFrom(addr netip.Addr) netip.Addr
 }
 
+// PacketSource takes the packets of one local socket.
+type PacketSource interface {
+	// Send returns false if the source is closed and off the NatTable: the
+	// packet belongs to the one that replaces it. It does not block.
+	Send(PacketAdapter) bool
+}
+
 type NatTable interface {
-	GetOrCreate(key string, maker func() PacketSender) (PacketSender, bool)
+	GetOrCreate(key string, maker func() PacketSource) PacketSource
 
 	Delete(key string)
 
@@ -352,9 +358,5 @@ type NatTable interface {
 
 	RangeForLocalConn(lAddr string, f func(key string, value *net.UDPConn) bool)
 
-	GetOrCreateLockForLocalConn(lAddr string, key string) (*sync.Cond, bool)
-
 	DeleteForLocalConn(lAddr, key string)
-
-	DeleteLockForLocalConn(lAddr, key string)
 }
