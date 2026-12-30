@@ -85,6 +85,7 @@ func TestURLTestJSONReplacesADeadOrGoneCurrentNode(t *testing.T) {
 	a := &measuredProxy{name: "A", delay: 100, alive: true}
 	b := &measuredProxy{name: "B", delay: 200, alive: true}
 	group, provider := measuredGroup(t, []C.Proxy{a, b})
+	endSeries(t, group.GroupBase)
 	if got := group.fast(false); got != C.Proxy(a) {
 		t.Fatalf("first dial: %v", got)
 	}

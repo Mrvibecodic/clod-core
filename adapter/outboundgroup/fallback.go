@@ -150,7 +150,12 @@ func (f *Fallback) wentTo(proxy C.Proxy) {
 	if !proxy.AliveForTestUrl(f.testUrl) || f.on.Load() == proxy {
 		return
 	}
-	if last := f.on.Swap(proxy); last != nil && last != proxy && !last.AliveForTestUrl(f.testUrl) {
+	last := f.on.Swap(proxy)
+	if last == nil || last == proxy {
+		return
+	}
+	last = heirOf(last, f.GetProxies(false))
+	if last != nil && last != proxy && !last.AliveForTestUrl(f.testUrl) {
 		f.leftDead(last, f.doubt())
 	}
 }
