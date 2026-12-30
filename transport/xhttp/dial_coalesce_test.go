@@ -430,6 +430,13 @@ func returnsWithin(t *testing.T, d time.Duration, what string, fn func()) {
 	}
 }
 
+// boundedDial — dial под сроком и паузами процесса, без склейки и запасной
+// попытки.
+func boundedDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
+	g, ctx := newGuardedDial(ctx)
+	return g.run(ctx, coalescedDialTimeout, dial, network, addr)
+}
+
 func TestBoundedDialTimeout(t *testing.T) {
 	setDialTimeout(t, 100*time.Millisecond)
 	start := time.Now()

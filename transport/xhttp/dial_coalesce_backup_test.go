@@ -501,8 +501,8 @@ func (c *noteConn) isClosed() bool {
 }
 
 // spareAttempt — попытка и её контекст, как их собирает lead.
-func spareAttempt(ctx context.Context, stop <-chan struct{}) (*dialAttempt, context.Context) {
-	a := newDialAttempt(stop, nil)
+func spareAttempt(ctx context.Context) (*dialAttempt, context.Context) {
+	a := newDialAttempt(new(spareSlot))
 	return a, context.WithValue(ctx, dialAttemptKey{}, a)
 }
 
@@ -533,7 +533,7 @@ func spareDials(t *testing.T) (dial func(context.Context, string, string) (net.C
 func TestCoalesceDialsSpareWithoutTLS(t *testing.T) {
 	setSpareIdle(t, 700*time.Millisecond)
 	dial, leader, backup, _ := spareDials(t)
-	a, ctx := spareAttempt(context.Background(), nil)
+	a, ctx := spareAttempt(context.Background())
 	conn, err := dialWithBackup(ctx, a, dial, "tcp", "x")
 	if err != nil {
 		t.Fatal(err)
@@ -557,7 +557,7 @@ func TestCoalesceDialsSpareWithoutTLS(t *testing.T) {
 // ответ, не дожидаясь coalescedSpareIdle.
 func TestCoalesceDialsSpareClosedByServer(t *testing.T) {
 	dial, leader, _, peer := spareDials(t)
-	a, ctx := spareAttempt(context.Background(), nil)
+	a, ctx := spareAttempt(context.Background())
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func TestCoalesceDialsSpareClosedWithAttempt(t *testing.T) {
 	dial, leader, _, _ := spareDials(t)
 	parent, abort := context.WithCancel(context.Background())
 	defer abort()
-	a, ctx := spareAttempt(parent, nil)
+	a, ctx := spareAttempt(parent)
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -631,9 +631,8 @@ func TestCoalesceDialsSpareDialOutlivesTransportClose(t *testing.T) {
 		}
 		return backup, nil
 	}
-	stop := make(chan struct{})
-	close(stop)
-	a, ctx := spareAttempt(context.Background(), stop)
+	a, ctx := spareAttempt(context.Background())
+	a.slot.close()
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +666,7 @@ func TestCoalesceDialsSpareDialBoundedByAttempt(t *testing.T) {
 		}
 		return backup, nil
 	}
-	a, ctx := spareAttempt(context.Background(), nil)
+	a, ctx := spareAttempt(context.Background())
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -701,7 +700,7 @@ func TestCoalesceDialsSpareDialCutWithAttempt(t *testing.T) {
 	}
 	parent, abort := context.WithCancel(context.Background())
 	defer abort()
-	a, ctx := spareAttempt(parent, nil)
+	a, ctx := spareAttempt(parent)
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -728,7 +727,7 @@ func TestCoalesceDialsNoBackupForCutAttempt(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	parent, abort := context.WithCancel(context.Background())
-	a, ctx := spareAttempt(parent, nil)
+	a, ctx := spareAttempt(parent)
 	abort()
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err == nil {
 		t.Fatal("a cut attempt returned a conn")
@@ -753,7 +752,7 @@ func TestCoalesceDialsBackupWinsAfterLeaderFails(t *testing.T) {
 		time.Sleep(350 * time.Millisecond)
 		return backup, nil
 	}
-	a, ctx := spareAttempt(context.Background(), nil)
+	a, ctx := spareAttempt(context.Background())
 	conn, err := dialWithBackup(ctx, a, dial, "tcp", "x")
 	if err != nil {
 		t.Fatalf("the attempt failed with %v while its backup dial succeeded", err)
@@ -776,7 +775,7 @@ func TestCoalesceDialsNoBackupWhileResolving(t *testing.T) {
 		found()
 		return DialTCPUp(ctx, conn), nil
 	}
-	a, ctx := spareAttempt(context.Background(), nil)
+	a, ctx := spareAttempt(context.Background())
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +802,7 @@ func TestCoalesceDialsBackupAfterResolving(t *testing.T) {
 	}
 	parent, stop := context.WithCancel(context.Background())
 	defer stop()
-	a, ctx := spareAttempt(parent, nil)
+	a, ctx := spareAttempt(parent)
 	start := time.Now()
 	conn, err := dialWithBackup(ctx, a, dial, "tcp", "x")
 	if err != nil {
