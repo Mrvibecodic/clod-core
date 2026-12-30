@@ -373,7 +373,7 @@ func TestResetNetworkClosesTheConnectionsSetAside(t *testing.T) {
 	pool.tcpClients.PushFront(current)
 
 	pool.ResetNetwork()
-	if !old.closed.Load() || !current.closed.Load() {
+	if !closedSoon(old) || !closedSoon(current) {
 		t.Fatalf("closed: the one set aside %v, the one in the pool %v", old.closed.Load(), current.closed.Load())
 	}
 	if n := setAside(pool); n != 0 {
@@ -411,5 +411,42 @@ func TestAConnectionTakenAsItIsSetAsideStaysOpen(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if c.closed.Load() {
 		t.Fatal("closed before the stream opened")
+	}
+}
+
+// slowClient is one whose handshake is in progress: it closes once that ends.
+type slowClient struct {
+	countedClient
+	handshake chan struct{}
+}
+
+func (c *slowClient) Close() {
+	<-c.handshake
+	c.countedClient.Close()
+}
+
+func TestResetNetworkDoesNotWaitForAHandshake(t *testing.T) {
+	handshake := make(chan struct{})
+	old, current := &slowClient{handshake: handshake}, &slowClient{handshake: handshake}
+	old.streams.Store(1)
+	pool := &PoolClient{}
+	pool.tcpClients.PushFront(old)
+	if !pool.Retire() {
+		t.Fatal("the connection was not set aside")
+	}
+	pool.tcpClients.PushFront(current)
+	reset := make(chan struct{})
+	go func() {
+		pool.ResetNetwork()
+		close(reset)
+	}()
+	select {
+	case <-reset:
+	case <-time.After(2 * time.Second):
+		t.Error("the reset waits for the handshakes")
+	}
+	close(handshake)
+	if !closedSoon(&old.countedClient) || !closedSoon(&current.countedClient) {
+		t.Fatal("a connection stayed open")
 	}
 }

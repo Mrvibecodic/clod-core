@@ -121,27 +121,21 @@ func (t *PoolClient) getClient(udp bool) Client {
 	}
 }
 
+// ResetNetwork closes the connections of the network the device has left, the
+// ones set aside too. Closing one waits for a handshake it has in progress,
+// which over a lost network ends by its timeout alone: nobody waits for that.
 func (t *PoolClient) ResetNetwork() {
-	var stale []Client
-	detach := func(clients *list.List[Client], clientsMutex *sync.Mutex) {
-		clientsMutex.Lock()
-		defer clientsMutex.Unlock()
-		for it := clients.Front(); it != nil; it = it.Next() {
-			if it.Value != nil {
-				stale = append(stale, it.Value)
-			}
-		}
-		clients.Init()
-	}
-	detach(&t.tcpClients, &t.tcpClientsMutex)
-	detach(&t.udpClients, &t.udpClientsMutex)
-	// Closing a client waits for a handshake it has in progress; new dials
-	// get a fresh client meanwhile instead of waiting with it.
+	t.tcpClientsMutex.Lock()
+	t.udpClientsMutex.Lock()
+	stale := append(pooled(&t.tcpClients), pooled(&t.udpClients)...)
+	t.tcpClients.Init()
+	t.udpClients.Init()
+	t.udpClientsMutex.Unlock()
+	t.tcpClientsMutex.Unlock()
 	for _, client := range stale {
-		client.Close()
+		go client.Close()
 	}
-	// The ones set aside belong to the network left as well.
-	t.aside.Close(Client.Close)
+	t.aside.Close(func(client Client) { go client.Close() })
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
