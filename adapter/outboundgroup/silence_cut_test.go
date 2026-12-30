@@ -21,7 +21,7 @@ func cutGroup() (*GroupBase, *measuredProxy, *askCounter) {
 func windows(gb *GroupBase) (quiet, cut time.Time) {
 	gb.silence.mu.Lock()
 	defer gb.silence.mu.Unlock()
-	return gb.silence.quietUntil, gb.silence.cutQuietUntil
+	return gb.silence.silent.until, gb.silence.cuts.until
 }
 
 // A check started by cut connections that found the node alive leaves its
@@ -71,7 +71,7 @@ func TestCutsMixedWithSilenceLeaveThePauseOfASilentSite(t *testing.T) {
 // expire ends the pause of a silent site, as if it had run out.
 func expire(gb *GroupBase) {
 	gb.silence.mu.Lock()
-	gb.silence.quietUntil = time.Now().Add(-time.Millisecond)
+	gb.silence.silent.until = time.Now().Add(-time.Millisecond)
 	gb.silence.mu.Unlock()
 }
 
@@ -165,7 +165,7 @@ func TestAnAnswerStartsBothPausesAnew(t *testing.T) {
 	gb.noteAnswer(node, born)
 	gb.silence.mu.Lock()
 	gb.silence.answeredAt = time.Now().Add(-silenceAfter - time.Second)
-	gb.silence.quietUntil, gb.silence.cutQuietUntil = time.Time{}, time.Time{}
+	gb.silence.silent.until, gb.silence.cuts.until = time.Time{}, time.Time{}
 	gb.silence.mu.Unlock()
 	cuts(gb, node, asks, silenceCount)
 	asks.want(t, 3)
@@ -193,7 +193,7 @@ func TestThePauseOfCutsGrowsAlone(t *testing.T) {
 			t.Fatalf("cut connections left a pause of a silent site of %s", time.Until(quiet))
 		}
 		gb.silence.mu.Lock()
-		gb.silence.cutQuietUntil = time.Now()
+		gb.silence.cuts.until = time.Now()
 		gb.silence.mu.Unlock()
 	}
 	cuts(gb, node, asks, silenceCount)
@@ -228,7 +228,7 @@ func TestThePauseOfCutsLeavesTheOtherPauses(t *testing.T) {
 	gb.asked(node, verdictNoNetwork, false)
 	silent(gb, node, asks, silenceCount)
 	gb.silence.mu.Lock()
-	gb.silence.cutQuietUntil = time.Now()
+	gb.silence.cuts.until = time.Now()
 	gb.silence.mu.Unlock()
 	cuts(gb, node, asks, silenceCount)
 	asks.want(t, 2)
@@ -236,7 +236,7 @@ func TestThePauseOfCutsLeavesTheOtherPauses(t *testing.T) {
 	gb.noteAnswer(node, born)
 	gb.silence.mu.Lock()
 	gb.silence.answeredAt = time.Now().Add(-silenceAfter - time.Second)
-	gb.silence.cutQuietUntil = time.Now().Add(time.Minute)
+	gb.silence.cuts.until = time.Now().Add(time.Minute)
 	gb.silence.mu.Unlock()
 	cuts(gb, node, asks, silenceCount)
 	asks.want(t, 2)
@@ -253,7 +253,7 @@ func TestBurstsOfCutsAskOncePerPause(t *testing.T) {
 	for i := 0; i < bursts; i++ {
 		if i%2 == 0 {
 			gb.silence.mu.Lock()
-			gb.silence.quietUntil, gb.silence.cutQuietUntil = time.Now(), time.Now()
+			gb.silence.silent.until, gb.silence.cuts.until = time.Now(), time.Now()
 			gb.silence.mu.Unlock()
 		}
 		before := asks.n.Load()

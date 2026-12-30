@@ -55,7 +55,7 @@ func TestASecondTryAfterAWaitForTheTurnKeepsItsWholeTimeout(t *testing.T) {
 		run        func(gb *GroupBase, p C.Proxy, d doubt) bool
 	}{
 		{"a check of a doubt", "192.0.2.61", func(gb *GroupBase, p C.Proxy, d doubt) bool {
-			return gb.askHeld([]C.Proxy{p}, d)[0].answered
+			return gb.askHeld([]C.Proxy{p}, d)[0].Answered
 		}},
 		{"a control probe", "192.0.2.62", func(gb *GroupBase, p C.Proxy, d doubt) bool {
 			gb.recheckTurn(p, d, time.Time{})

@@ -113,7 +113,7 @@ func askedGroup(t *testing.T, nodes ...*askedProxy) (*GroupBase, *countingProvid
 func quiet(gb *GroupBase) bool {
 	gb.silence.mu.Lock()
 	defer gb.silence.mu.Unlock()
-	return time.Now().Before(gb.silence.quietUntil)
+	return time.Now().Before(gb.silence.silent.until)
 }
 
 // A silent node beside one that answers at its first try is dead: its answer
@@ -312,7 +312,7 @@ func TestANodeThatAnswersWhileItsConnectionsFailIsAskedAgainSoon(t *testing.T) {
 	wait := func() time.Duration {
 		gb.silence.mu.Lock()
 		defer gb.silence.mu.Unlock()
-		return time.Until(gb.silence.failedQuietUntil).Round(time.Second)
+		return time.Until(gb.silence.failed.until).Round(time.Second)
 	}
 	for _, want := range []time.Duration{silenceAfter, 2 * silenceAfter, 4 * silenceAfter, 8 * silenceAfter, silencePause, silencePause} {
 		gb.failedOf(a, time.Now(), d)
@@ -320,7 +320,7 @@ func TestANodeThatAnswersWhileItsConnectionsFailIsAskedAgainSoon(t *testing.T) {
 			t.Fatalf("asked again in %s, want %s", got, want)
 		}
 		gb.silence.mu.Lock()
-		gb.silence.failedQuietUntil = time.Time{}
+		gb.silence.failed.until = time.Time{}
 		gb.silence.mu.Unlock()
 	}
 	if a.records() != 0 {
@@ -522,8 +522,8 @@ func TestFailedConnectionsThatStartedNoCheckMakeNoWaitLonger(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		gb.failedOf(a, time.Now(), d)
 		gb.silence.mu.Lock()
-		wait, grown := time.Until(gb.silence.failedQuietUntil), gb.silence.failedPause
-		gb.silence.failedQuietUntil = time.Time{}
+		wait, grown := time.Until(gb.silence.failed.until), gb.silence.failed.pause
+		gb.silence.failed.until = time.Time{}
 		gb.silence.mu.Unlock()
 		if wait > silenceAfter || grown != 0 {
 			t.Fatalf("a check that did not start left a wait of %s, grown to %s", wait, grown)
@@ -641,7 +641,7 @@ func TestTheLastNodeIsNotAskedAboutAllTheTimeWithoutANetwork(t *testing.T) {
 	for _, want := range []time.Duration{silencePause, 2 * silencePause} {
 		gb.askOf(a, d, false)
 		gb.silence.mu.Lock()
-		wait := time.Until(gb.silence.quietUntil).Round(time.Second)
+		wait := time.Until(gb.silence.silent.until).Round(time.Second)
 		gb.silence.mu.Unlock()
 		if wait != want {
 			t.Fatalf("the next check in %s, want %s", wait, want)
@@ -690,10 +690,10 @@ func TestARoundThatHadAskedTheLastNodeIsNoOutage(t *testing.T) {
 		gb.failedOf(a, time.Now(), d)
 		gb.silence.mu.Lock()
 		defer gb.silence.mu.Unlock()
-		if wait := time.Until(gb.silence.failedQuietUntil); wait > silenceAfter {
+		if wait := time.Until(gb.silence.failed.until); wait > silenceAfter {
 			t.Fatalf("%s: the next check in %s", when, wait)
 		}
-		gb.silence.failedQuietUntil = time.Time{}
+		gb.silence.failed.until = time.Time{}
 	}
 	pd.HealthCheck()
 	if !a.AliveForTestUrl(server.URL) || b.AliveForTestUrl(server.URL) {
