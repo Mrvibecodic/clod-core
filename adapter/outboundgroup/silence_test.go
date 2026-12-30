@@ -108,7 +108,7 @@ func TestAnAnswerEndsTheWaitOfALostNetwork(t *testing.T) {
 		gb.silence.mu.Lock()
 		defer gb.silence.mu.Unlock()
 		now := time.Now()
-		return now.Before(gb.silence.quietUntil), now.Before(gb.silence.failedQuietUntil)
+		return now.Before(gb.silence.silent.until), now.Before(gb.silence.failed.until)
 	}
 	gb.noteSilence(node, born, time.Now(), func() {})
 	gb.asked(node, verdictNoNetwork, false)
@@ -138,7 +138,7 @@ func TestTheEndOfACheckLeavesTheNextNodeAlone(t *testing.T) {
 	gb.noteSilence(b, born.Add(time.Second), time.Now(), asks.ask)
 	gb.asked(a, verdictNoNetwork, false)
 	gb.silence.mu.Lock()
-	asking, quiet, lost := gb.silence.asking, time.Now().Before(gb.silence.quietUntil), gb.silence.noNetwork
+	asking, quiet, lost := gb.silence.asking, time.Now().Before(gb.silence.silent.until), gb.silence.noNetwork
 	gb.silence.mu.Unlock()
 	if asking {
 		t.Fatal("the check did not end")
@@ -188,7 +188,7 @@ func TestThePauseAfterANodeFoundAliveGrows(t *testing.T) {
 	pause := func() time.Duration {
 		gb.silence.mu.Lock()
 		defer gb.silence.mu.Unlock()
-		return time.Until(gb.silence.quietUntil).Round(time.Second)
+		return time.Until(gb.silence.silent.until).Round(time.Second)
 	}
 	for i, want := range []time.Duration{silencePause, 2 * silencePause, silencePauseMax, silencePauseMax} {
 		silent(gb, node, asks, silenceCount)
@@ -200,7 +200,7 @@ func TestThePauseAfterANodeFoundAliveGrows(t *testing.T) {
 		silent(gb, node, asks, silenceCount)
 		asks.want(t, int32(i+1))
 		gb.silence.mu.Lock()
-		gb.silence.quietUntil = time.Now()
+		gb.silence.silent.until = time.Now()
 		gb.silence.mu.Unlock()
 	}
 
@@ -213,7 +213,7 @@ func TestThePauseAfterANodeFoundAliveGrows(t *testing.T) {
 	}
 
 	gb.silence.mu.Lock()
-	gb.silence.quietUntil = time.Now()
+	gb.silence.silent.until = time.Now()
 	gb.silence.mu.Unlock()
 	before := asks.n.Load()
 	silent(gb, node, asks, silenceCount)

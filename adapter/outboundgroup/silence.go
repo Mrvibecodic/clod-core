@@ -42,36 +42,38 @@ type silence struct {
 	// node is the node whose connections are counted, since is when the
 	// first of them was opened: the connections of a node the group has left
 	// are older, and what becomes of them says nothing of the node of now.
-	node       C.Proxy
-	since      time.Time
-	count      int
-	answeredAt time.Time
-	asking     bool
-	pause      time.Duration
-	// failedPause is the wait after failed connections asked about a node
-	// that then answered: short, a failed connection is the node's own word,
-	// and longer each time in a row, a node that answers every time is not
-	// asked about every few seconds.
-	failedPause time.Duration
-	// noNetwork: the windows below were set because nobody answered. An
-	// answer through the node ends them: the network is back.
+	node  C.Proxy
+	since time.Time
+	// count is how many connections in a row went unanswered, timed how many
+	// of them ran out their wait, as opposed to being cut.
+	count, timed int
+	answeredAt   time.Time
+	// asking: a check runs. byCuts: cut connections alone started it.
+	asking, byCuts bool
+	// What holds the next check back, by what would start it: a site that
+	// keeps silent must not keep a node that refuses connections from being
+	// asked about, nor sites the server refuses one that goes silent.
+	silent, failed, cuts window
+	// noNetwork: the windows were set because nobody answered. An answer
+	// through the node ends them: the network is back.
 	noNetwork bool
-	// quietUntil is when unanswered connections may ask about the node
-	// again, failedQuietUntil when failed ones may: a site that keeps silent
-	// must not keep a node that refuses connections from being asked about.
-	quietUntil       time.Time
-	failedQuietUntil time.Time
-	// timed is how many of the connections counted ran out their wait, as
-	// opposed to being cut. A check started by cut connections alone (byCuts)
-	// that finds the node alive holds back cut connections only, until
-	// cutQuietUntil: they were the server refusing sites, and they say
-	// nothing of whether the node goes silent after. That pause grows with
-	// its own checks (cutPause), so it neither lengthens the pause of a
-	// silent site nor is lengthened by it.
-	timed         int
-	byCuts        bool
-	cutPause      time.Duration
-	cutQuietUntil time.Time
+}
+
+// window holds the next check back until a time, longer after every check in
+// a row.
+type window struct {
+	until time.Time
+	pause time.Duration
+}
+
+func (w *window) grow(now time.Time, first, most time.Duration) {
+	if w.pause == 0 {
+		w.pause = first
+	}
+	w.until = now.Add(w.pause)
+	if w.pause *= 2; w.pause > most {
+		w.pause = most
+	}
 }
 
 // follows reports whether the connection opened at born through p is one of
@@ -84,9 +86,8 @@ func (s *silence) follows(p C.Proxy, born time.Time) bool {
 		return false
 	}
 	// What was found out of the node before says nothing of this one.
-	s.node, s.since, s.count, s.answeredAt = p, born, 0, time.Time{}
-	s.pause, s.failedPause, s.quietUntil, s.failedQuietUntil, s.noNetwork = 0, 0, time.Time{}, time.Time{}, false
-	s.timed, s.cutPause, s.cutQuietUntil = 0, 0, time.Time{}
+	s.node, s.since, s.count, s.timed, s.answeredAt = p, born, 0, 0, time.Time{}
+	s.silent, s.failed, s.cuts, s.noNetwork = window{}, window{}, window{}, false
 	return true
 }
 
@@ -318,10 +319,11 @@ func (gb *GroupBase) noteAnswer(p C.Proxy, born time.Time) {
 	s := &gb.silence
 	s.mu.Lock()
 	if s.follows(p, born) {
-		s.answeredAt, s.count, s.timed, s.pause, s.failedPause, s.cutPause = time.Now(), 0, 0, 0, 0, 0
+		s.answeredAt, s.count, s.timed = time.Now(), 0, 0
 		if s.noNetwork {
-			s.noNetwork, s.quietUntil, s.failedQuietUntil = false, time.Time{}, time.Time{}
+			s.noNetwork, s.silent, s.failed = false, window{}, window{}
 		}
+		s.silent.pause, s.failed.pause, s.cuts.pause = 0, 0, 0
 	}
 	s.mu.Unlock()
 }
@@ -362,7 +364,7 @@ func (gb *GroupBase) note(p C.Proxy, born, sent time.Time, ask func(), cut bool)
 		}
 	}
 	now := time.Now()
-	if cut && now.Before(s.cutQuietUntil) {
+	if cut && now.Before(s.cuts.until) {
 		// What a check that found the node alive has just answered.
 		s.mu.Unlock()
 		return
@@ -371,7 +373,7 @@ func (gb *GroupBase) note(p C.Proxy, born, sent time.Time, ask func(), cut bool)
 	if !cut {
 		s.timed++
 	}
-	start := s.count >= silenceCount && !s.asking && !now.Before(s.quietUntil)
+	start := s.count >= silenceCount && !s.asking && !now.Before(s.silent.until)
 	if start {
 		s.byCuts = s.timed == 0
 		s.count, s.timed, s.asking = 0, 0, true
@@ -418,159 +420,71 @@ func (gb *GroupBase) asked(p C.Proxy, v verdict, failed bool) {
 	// A check that found the node alive changes no mark: what started it and
 	// how long it holds the next one back is told in the log alone, once the
 	// lock is let go.
-	var by string
 	var wait time.Duration
+	held, first, most, by := &s.silent, silencePause, silencePauseMax, "запросов без ответа"
 	s.mu.Lock()
 	defer func() {
 		s.mu.Unlock()
-		if by != "" {
+		if wait > 0 {
 			log.Debugln("[Проба] %s: проверен из-за %s — отвечает, следующая такая проверка не раньше чем через %d с",
 				p.Name(), by, int(wait.Round(time.Second)/time.Second))
 		}
 	}()
 	s.asking = false
 	now := time.Now()
-	switch s.node {
-	case p:
-	case nil:
+	if s.node == nil {
 		s.node, s.since = p, now
-	default:
+	} else if s.node != p {
 		return
 	}
-	grown := func(pause *time.Duration) time.Time {
-		if *pause == 0 {
-			*pause = silencePause
-		}
-		until := now.Add(*pause)
-		if *pause *= 2; *pause > silencePauseMax {
-			*pause = silencePauseMax
-		}
-		return until
+	switch {
+	case failed:
+		// The node answers while connections through it fail.
+		held, first, most, by = &s.failed, silenceAfter, silencePause, "неоткрывшихся соединений"
+	case s.byCuts && v == verdictAlive:
+		held, by = &s.cuts, "оборванных соединений"
 	}
 	s.noNetwork = v == verdictNoNetwork
-	switch {
-	case v == verdictDead:
-		s.pause, s.failedPause, s.quietUntil, s.failedQuietUntil = 0, 0, time.Time{}, time.Time{}
-		s.cutPause, s.cutQuietUntil = 0, time.Time{}
-	case v == verdictNoNetwork:
-		until := grown(&s.pause)
-		s.quietUntil, s.failedQuietUntil = until, until
-	case v == verdictAlive && !failed && s.byCuts:
-		s.cutQuietUntil = grown(&s.cutPause)
-		by, wait = "оборванных соединений", s.cutQuietUntil.Sub(now)
-	case v == verdictAlive && !failed:
-		s.quietUntil = grown(&s.pause)
-		by, wait = "запросов без ответа", s.quietUntil.Sub(now)
-	case v == verdictAlive:
-		// The node answers while connections through it fail.
-		if s.failedPause == 0 {
-			s.failedPause = silenceAfter
-		}
-		s.failedQuietUntil = now.Add(s.failedPause)
-		by, wait = "неоткрывшихся соединений", s.failedPause
-		if s.failedPause *= 2; s.failedPause > silencePause {
-			s.failedPause = silencePause
-		}
-	case failed:
-		s.failedQuietUntil = now.Add(silenceAfter)
+	switch v {
+	case verdictDead:
+		s.silent, s.failed, s.cuts = window{}, window{}, window{}
+	case verdictNoNetwork:
+		s.silent.grow(now, silencePause, silencePauseMax)
+		s.failed.until = s.silent.until
+	case verdictAlive:
+		held.grow(now, first, most)
+		wait = held.until.Sub(now)
 	default:
-		s.quietUntil = now.Add(silenceAfter)
+		held.until = now.Add(silenceAfter)
 	}
 }
 
-// heldProxy has a node probed without the result being written to it: the
-// caller decides what the probe means.
-type heldProxy struct {
-	C.Proxy
-
-	mu      sync.Mutex
-	results []*C.ProbeResult
-	soft    []time.Time
-	// tries is how many tries the node was given, firstAnswered whether the
-	// first of them answered.
-	tries         int
-	firstAnswered bool
-}
-
-// URLTest notes whether the first try answered. The failures written say it
-// less well: a node that keeps shared connections and answered at its second
-// try, over a new connection, has no failure of its hung first try written.
-func (h *heldProxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
-	h.mu.Lock()
-	h.tries++
-	first := h.tries == 1
-	h.mu.Unlock()
-	delay, err := h.Proxy.URLTest(ctx, url, expectedStatus)
-	if result := C.HeldProbe(ctx); first && result != nil && result.OK() {
-		h.mu.Lock()
-		h.firstAnswered = true
-		h.mu.Unlock()
-	}
-	return delay, err
-}
-
-func (h *heldProxy) RecordProbe(_ string, result *C.ProbeResult) {
-	h.mu.Lock()
-	h.results = append(h.results, result)
-	h.mu.Unlock()
-}
-
-func (h *heldProxy) RecordSoftFailure(_ string, at time.Time) {
-	h.mu.Lock()
-	h.soft = append(h.soft, at)
-	h.mu.Unlock()
-}
-
-func (h *heldProxy) LastProbeElapsed(url string) time.Duration {
-	if r, ok := h.Proxy.(C.ProbeRecorder); ok {
-		return r.LastProbeElapsed(url)
-	}
-	return 0
-}
-
-// steady reports whether the node answered at its first try.
-func (h *heldProxy) steady() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.firstAnswered
-}
-
+// answer is what a check found out of node; seen is the last probe written to
+// it before this one.
 type answer struct {
-	held *heldProxy
-	// seen is the last probe written to the node before this one.
+	*provider.HeldAnswer
+	node C.Proxy
 	seen time.Time
-	// known is false for a probe that found nothing out: it was cut short or
-	// the network was switching. steady: the node answered at its first try,
-	// as it stood when the probe ended.
-	answered, known, steady bool
 }
 
 // failed reports whether the node was probed and did not answer.
 func (a answer) failed() bool {
-	return a.known && !a.answered
+	return a.Known && !a.Answered
 }
 
 // stale reports whether the node has been probed by someone else since: what
 // they wrote is newer than this answer, and theirs stands.
 func (a answer) stale(url string) bool {
-	return !lastProbe(a.held.Proxy, url).Equal(a.seen)
+	return !lastProbe(a.node, url).Equal(a.seen)
 }
 
-// replay writes what the probe found to the node and reports whether it did:
-// not over a newer probe.
-func (a answer) replay(url string) bool {
-	r, ok := a.held.Proxy.(C.ProbeRecorder)
-	if !ok || a.stale(url) {
+// write writes the answer to the node and reports whether it did: not over a
+// newer probe.
+func (a answer) write(url string) bool {
+	if a.stale(url) {
 		return false
 	}
-	a.held.mu.Lock()
-	defer a.held.mu.Unlock()
-	for _, at := range a.held.soft {
-		r.RecordSoftFailure(url, at)
-	}
-	for _, result := range a.held.results {
-		r.RecordProbe(url, result)
-	}
+	a.Replay(url)
 	return true
 }
 
@@ -583,13 +497,10 @@ func (gb *GroupBase) askHeld(nodes []C.Proxy, d doubt) []answer {
 		wg.Add(1)
 		go func(i int, node C.Proxy) {
 			defer wg.Done()
-			held := &heldProxy{Proxy: node}
 			seen := lastProbe(node, d.url)
 			ctx, cancel := context.WithTimeout(context.Background(), probeBudget(timeout))
 			defer cancel()
-			_, err := provider.ProbeNode(ctx, held, d.url, expected, timeout)
-			known := err == nil || (ctx.Err() == nil && !errors.Is(err, provider.ErrProbeDiscarded))
-			answers[i] = answer{held: held, seen: seen, answered: err == nil, known: known, steady: err == nil && held.steady()}
+			answers[i] = answer{HeldAnswer: provider.ProbeHeld(ctx, node, d.url, expected, timeout), node: node, seen: seen}
 		}(i, node)
 	}
 	wg.Wait()
@@ -684,7 +595,7 @@ func (gb *GroupBase) failedOf(p C.Proxy, born time.Time, d doubt) {
 	}
 	s := &gb.silence
 	s.mu.Lock()
-	start := s.follows(p, born) && !s.asking && !time.Now().Before(s.failedQuietUntil)
+	start := s.follows(p, born) && !s.asking && !time.Now().Before(s.failed.until)
 	if start {
 		s.asking, s.byCuts = true, false
 	}
@@ -766,10 +677,10 @@ func (gb *GroupBase) askOf(p C.Proxy, d doubt, failed bool) {
 	answers := gb.askHeld(nodes, d)
 	self, others := answers[0], answers[1:]
 	switch {
-	case !self.known || self.stale(d.url):
+	case !self.Known || self.stale(d.url):
 		end(verdictNone)
 		return
-	case self.answered:
+	case self.Answered:
 		end(verdictAlive)
 		return
 	}
@@ -782,10 +693,10 @@ func (gb *GroupBase) askOf(p C.Proxy, d doubt, failed bool) {
 		answers = gb.askHeld(append(nodes, more...), d)
 		self, others = answers[0], answers[1:]
 		switch {
-		case !self.known || self.stale(d.url):
+		case !self.Known || self.stale(d.url):
 			end(verdictNone)
 			return
-		case self.answered:
+		case self.Answered:
 			end(verdictAlive)
 			return
 		case !anyAnswered(others):
@@ -801,13 +712,13 @@ func (gb *GroupBase) askOf(p C.Proxy, d doubt, failed bool) {
 	}
 	// A probe written to p by someone else meanwhile stands over this
 	// answer: nothing was found out.
-	if !self.replay(d.url) {
+	if !self.write(d.url) {
 		end(verdictNone)
 		return
 	}
 	for _, each := range silent {
-		if each.replay(d.url) {
-			log.Warnln("[Проба] %s: не ответил дважды рядом с ответившими — узел помечен мёртвым", each.held.Name())
+		if each.write(d.url) {
+			log.Warnln("[Проба] %s: не ответил дважды рядом с ответившими — узел помечен мёртвым", each.node.Name())
 		}
 	}
 	reason := "запросы через узел остаются без ответа"
@@ -823,7 +734,7 @@ func (gb *GroupBase) askOf(p C.Proxy, d doubt, failed bool) {
 // the first try.
 func allSteady(answers []answer) bool {
 	for _, each := range answers {
-		if !each.steady {
+		if !each.Steady {
 			return false
 		}
 	}
@@ -832,7 +743,7 @@ func allSteady(answers []answer) bool {
 
 func anyAnswered(answers []answer) bool {
 	for _, each := range answers {
-		if each.answered {
+		if each.Answered {
 			return true
 		}
 	}

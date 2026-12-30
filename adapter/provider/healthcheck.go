@@ -928,6 +928,9 @@ type probeHow struct {
 	// fresh has the first try of a node that keeps shared connections go
 	// over a new one too.
 	fresh bool
+	// own has the node probed even while another check probes it, with
+	// nothing shared either way.
+	own bool
 }
 
 func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.IntRanges[uint16], how probeHow) (probeOutcome, *C.ProbeResult) {
@@ -941,6 +944,10 @@ func (hc *HealthCheck) probeWith(p C.Proxy, url string, expectedStatus utils.Int
 	if how.hold != nil {
 		how.hold.to = recorder
 		recorder = how.hold
+	}
+
+	if how.own {
+		return hc.probeOnce(p, recorder, url, expectedStatus, how.fresh)
 	}
 
 	key := probeFlightKey(p, url, expectedStatus)
