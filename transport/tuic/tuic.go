@@ -26,6 +26,7 @@ var TooManyOpenStreams = types.TooManyOpenStreams
 
 const DefaultStreamReceiveWindow = common.DefaultStreamReceiveWindow
 const DefaultConnectionReceiveWindow = common.DefaultConnectionReceiveWindow
+const SharedConnectionReceiveWindow = common.SharedConnectionReceiveWindow
 
 var GenTKN = v4.GenTKN
 var PacketOverHeadV4 = v4.PacketOverHead

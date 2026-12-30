@@ -17,6 +17,7 @@ import (
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
+	"github.com/metacubex/mihomo/transport/tuic/common"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -171,6 +172,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				MaxIncomingStreams: -1, // don't allow the server to create bidirectional streams
 				KeepAlivePeriod:    keepAlivePeriod,
 				MaxIdleTimeout:     ConnIdleTimeout,
+
+				InitialConnectionReceiveWindow: common.SharedConnectionReceiveWindow,
+				MaxConnectionReceiveWindow:     common.SharedConnectionReceiveWindow,
 			},
 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 				return dialQUIC(ctx, cfg)
