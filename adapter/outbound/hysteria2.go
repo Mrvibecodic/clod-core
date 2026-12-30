@@ -127,14 +127,14 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 
 func (h *Hysteria2) ResetNetwork() {
 	if h.conns != nil {
-		_ = h.conns.closeAll(errors.New("network changed"))
+		h.conns.closeAll(errors.New("network changed"))
 	}
 }
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
 	if h.conns != nil {
-		return h.conns.closeAll(errors.New("proxy removed"))
+		h.conns.closeAll(errors.New("proxy removed"))
 	}
 	return nil
 }

@@ -28,7 +28,6 @@ type hy2Conns struct {
 
 	mu    sync.Mutex
 	conn  *hy2Conn
-	reset int // how many times closeAll ran
 	aside map[*hy2Conn]struct{}
 }
 
@@ -50,18 +49,17 @@ func newHy2Conns(newClient func() (*hysteria2.Client, error)) (*hy2Conns, error)
 type pinnedHy2Conn struct {
 	conns *hy2Conns
 	conn  *hy2Conn
-	reset int
 }
 
 // take returns the connection for a new stream, and done ends the stream. A
 // stream pinned to a connection closed meanwhile gets none: its client would
-// dial again, and nobody would close that.
+// dial again.
 func (s *hy2Conns) take(ctx context.Context) (client *hysteria2.Client, done func(), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	conn := s.conn
 	if pin, ok := C.PinnedConn(ctx).(pinnedHy2Conn); ok && pin.conns == s {
-		if conn = pin.conn; conn.closed || pin.reset != s.reset {
+		if conn = pin.conn; conn.closed {
 			return nil, nil, net.ErrClosed
 		}
 	}
@@ -73,6 +71,12 @@ func (s *hy2Conns) done(conn *hy2Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	conn.open--
+	if conn.closed && conn.open == 0 {
+		// The stream may have dialed after the client was closed, and the
+		// client opens a new connection then: that one too waits for what
+		// the stream has yet to send.
+		time.AfterFunc(hy2AsideGrace, func() { _ = conn.client.CloseWithError(errHy2Moved) })
+	}
 	if _, aside := s.aside[conn]; aside {
 		s.closeIdleLocked(conn)
 	}
@@ -120,35 +124,34 @@ func (s *hy2Conns) replaceLocked(next *hy2Conn) {
 	s.closeIdleLocked(old)
 }
 
-func (s *hy2Conns) closeAll(err error) error {
+// closeAll closes every connection of the node. The node may go on, over a new
+// client: closing one waits for a dial it has in progress, and the next streams
+// would wait with it.
+func (s *hy2Conns) closeAll(err error) {
+	client, clientErr := s.newClient()
 	s.mu.Lock()
-	clients := []*hysteria2.Client{s.conn.client}
+	defer s.mu.Unlock()
+	s.aside[s.conn] = struct{}{}
 	for conn := range s.aside {
-		conn.closed = true
-		clients = append(clients, conn.client)
+		conn.closed = clientErr == nil || conn != s.conn
+		go conn.client.CloseWithError(err)
 	}
-	// The node may go on, and its client then dials anew.
-	s.reset++
 	s.aside = map[*hy2Conn]struct{}{}
-	s.mu.Unlock()
-	var errs []error
-	for _, client := range clients {
-		errs = append(errs, client.CloseWithError(err))
+	if clientErr == nil {
+		s.conn = &hy2Conn{client: client}
 	}
-	return errors.Join(errs...)
 }
 
 type hy2SpareConn struct {
 	conns       *hy2Conns
 	kept, spare *hy2Conn
-	reset       int
 }
 
 var _ C.SpareConn = (*hy2SpareConn)(nil)
 
 func (s *hy2Conns) spareConn() C.SpareConn {
 	s.mu.Lock()
-	kept, reset := s.conn, s.reset
+	kept := s.conn
 	ready := kept.open > 0 && !s.fullLocked()
 	s.mu.Unlock()
 	if !ready {
@@ -158,21 +161,21 @@ func (s *hy2Conns) spareConn() C.SpareConn {
 	if err != nil {
 		return nil
 	}
-	return &hy2SpareConn{conns: s, kept: kept, spare: &hy2Conn{client: client}, reset: reset}
+	return &hy2SpareConn{conns: s, kept: kept, spare: &hy2Conn{client: client}}
 }
 
 func (c *hy2SpareConn) Kept(ctx context.Context) context.Context {
-	return C.PinConn(ctx, pinnedHy2Conn{c.conns, c.kept, c.reset})
+	return C.PinConn(ctx, pinnedHy2Conn{c.conns, c.kept})
 }
 
 func (c *hy2SpareConn) Spare(ctx context.Context) context.Context {
-	return C.PinConn(ctx, pinnedHy2Conn{c.conns, c.spare, c.reset})
+	return C.PinConn(ctx, pinnedHy2Conn{c.conns, c.spare})
 }
 
 func (c *hy2SpareConn) Take() bool {
 	s := c.conns
 	s.mu.Lock()
-	taken := s.conn == c.kept && s.reset == c.reset
+	taken := s.conn == c.kept
 	if taken {
 		s.replaceLocked(c.spare)
 	}
