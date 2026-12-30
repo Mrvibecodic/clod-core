@@ -13,7 +13,7 @@ func TestHy2NodeMovesEveryTime(t *testing.T) {
 		defer conn.Close()
 		want += "o"
 		sockets.wait(t, want)
-		node.MoveConns()
+		node.Move()
 		hy2Say(t, conn)
 	}
 	_ = node.Close()
@@ -24,7 +24,7 @@ func TestHy2NodeMovesWithoutStreams(t *testing.T) {
 	node, sockets := newHy2Node(t, Hysteria2Option{})
 	ctx := context.Background()
 	_ = hy2Open(t, node, ctx).Close()
-	node.MoveConns()
+	node.Move()
 	defer hy2Open(t, node, ctx).Close()
 	sockets.wait(t, "xo")
 }
@@ -43,16 +43,13 @@ func TestGrpcNodesMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, node := range []interface {
-		grpcNode
-		ProxyAdapter
-	}{vmess, vless, trojan} {
+	for _, node := range []grpcNode{vmess, vless, trojan} {
 		conn, err := node.dialContext(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		NewAutoCloseProxyAdapter(node).(interface{ MoveConns() }).MoveConns()
-		if node.SpareConn() != nil {
+		kept(node).MoveConns()
+		if kept(node).SpareConn() != nil || !kept(node).KeepsConns() {
 			t.Fatalf("%s: the pool still has the old connection", node.Type())
 		}
 		_ = conn.Close()

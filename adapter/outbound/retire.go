@@ -2,90 +2,73 @@ package outbound
 
 import C "github.com/metacubex/mihomo/constant"
 
-// RetireConns has the node's next streams open over new connections and
-// reports whether it kept any: the streams of now go on over theirs. Nodes
-// that open a connection per stream keep none.
-func (v *Vless) RetireConns() bool {
-	retired := v.gunClient != nil && v.gunClient.Retire()
-	if v.xhttpClient != nil && v.xhttpClient.Retire() {
-		retired = true
+// keeper is the client that carries the node's streams over connections it
+// keeps, nil for a node that opens a connection per stream.
+func (v *Vless) keeper() any {
+	switch {
+	case v.gunClient != nil:
+		return v.gunClient
+	case v.xhttpClient != nil:
+		return v.xhttpClient
 	}
-	return retired
+	return nil
 }
 
-func (t *Trojan) RetireConns() bool {
-	return t.gunClient != nil && t.gunClient.Retire()
+func (t *Trojan) keeper() any {
+	if t.gunClient != nil {
+		return t.gunClient
+	}
+	return nil
 }
 
-func (v *Vmess) RetireConns() bool {
-	return v.gunClient != nil && v.gunClient.Retire()
+func (v *Vmess) keeper() any {
+	if v.gunClient != nil {
+		return v.gunClient
+	}
+	return nil
 }
 
-func (t *Tuic) RetireConns() bool {
-	return t.client != nil && t.client.Retire()
+func (t *Tuic) keeper() any {
+	if t.client != nil {
+		return t.client
+	}
+	return nil
 }
 
+func (h *Hysteria2) keeper() any { return h }
+
+func (h *Hysteria2) SpareConn() C.SpareConn { return h.conns.spareConn() }
+
+func (p *autoCloseProxyAdapter) keeper() any {
+	if k, ok := p.ProxyAdapter.(interface{ keeper() any }); ok {
+		return k.keeper()
+	}
+	return nil
+}
+
+// RetireConns has the node's next streams open over new connections and
+// reports whether it kept any: the streams of now go on over theirs.
 func (p *autoCloseProxyAdapter) RetireConns() bool {
-	r, ok := p.ProxyAdapter.(interface{ RetireConns() bool })
-	return ok && r.RetireConns()
+	k, ok := p.keeper().(interface{ Retire() bool })
+	return ok && k.Retire()
 }
 
 // KeepsConns reports whether the node carries all its streams over connections
 // it keeps: a new stream then opens no new connection.
-func (v *Vless) KeepsConns() bool {
-	return v.gunClient != nil || v.xhttpClient != nil && v.xhttpClient.Pooled()
-}
-
-func (t *Trojan) KeepsConns() bool {
-	return t.gunClient != nil
-}
-
-func (v *Vmess) KeepsConns() bool {
-	return v.gunClient != nil
-}
-
-func (t *Tuic) KeepsConns() bool {
-	return t.client != nil
-}
-
 func (p *autoCloseProxyAdapter) KeepsConns() bool {
-	k, ok := p.ProxyAdapter.(interface{ KeepsConns() bool })
-	return ok && k.KeepsConns()
+	k := p.keeper()
+	if pool, ok := k.(interface{ Pooled() bool }); ok && !pool.Pooled() {
+		return false
+	}
+	_, ok := k.(interface{ Retire() bool })
+	return ok
 }
 
 // SpareConn opens a new connection beside the one the node's streams use, nil
 // if they use none or the node keeps none.
 func (p *autoCloseProxyAdapter) SpareConn() C.SpareConn {
-	if s, ok := p.ProxyAdapter.(interface{ SpareConn() C.SpareConn }); ok {
-		return s.SpareConn()
+	if k, ok := p.keeper().(interface{ SpareConn() C.SpareConn }); ok {
+		return k.SpareConn()
 	}
 	return nil
-}
-
-func (v *Vless) SpareConn() C.SpareConn {
-	switch {
-	case v.gunClient != nil:
-		return v.gunClient.SpareConn()
-	case v.xhttpClient != nil:
-		return v.xhttpClient.SpareConn()
-	}
-	return nil
-}
-
-func (t *Trojan) SpareConn() C.SpareConn {
-	if t.gunClient == nil {
-		return nil
-	}
-	return t.gunClient.SpareConn()
-}
-
-func (v *Vmess) SpareConn() C.SpareConn {
-	if v.gunClient == nil {
-		return nil
-	}
-	return v.gunClient.SpareConn()
-}
-
-func (h *Hysteria2) SpareConn() C.SpareConn {
-	return h.conns.spareConn()
 }
