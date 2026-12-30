@@ -139,3 +139,73 @@ func TestANodeDroppedFromTheGroupEndsTheSeries(t *testing.T) {
 		t.Fatalf("a node dropped from the group was probed %d times", got)
 	}
 }
+
+// updated is the object a provider update puts in the place of the node, with
+// what the checks know of it.
+func updated(n *askedProxy) *askedProxy {
+	fresh := askedNode(n.name, n.addr, n.answers.Load())
+	fresh.dead.Store(n.dead.Load())
+	return fresh
+}
+
+// A subscription update replaces the objects of its nodes: the series goes on
+// over the one that has taken the node's place.
+func TestAProviderUpdateDoesNotEndTheSeries(t *testing.T) {
+	a, b := deadNode("A"), askedNode("B", "192.0.2.2", true)
+	gb, provider, d := probingGroup(a, b)
+	var again atomic.Int32
+	d.again = func() { again.Add(1) }
+	pause := 100 * time.Millisecond
+	gb.recheck(a, d, []time.Duration{pause, pause, pause, pause, pause}, recheckControlPauses)
+	fresh := updated(a)
+	provider.replace(fresh, updated(b))
+	waitFor(t, 2*time.Second, "the node is not probed after the update", func() bool { return fresh.asks.Load() >= 1 })
+	if a.asks.Load() != 0 {
+		t.Fatal("the replaced object was probed")
+	}
+	// The group leaving the node by its new object starts no second series.
+	_, first := followed(gb)
+	gb.leftDead(fresh, d)
+	if _, series := followed(gb); series != first {
+		t.Fatal("a second series of one node")
+	}
+	fresh.answers.Store(true)
+	waitFor(t, 2*time.Second, "the node was not given back", func() bool { return again.Load() == 1 })
+}
+
+// A namesake from another provider is another server.
+func TestANamesakeOfAnotherProviderIsAnotherNode(t *testing.T) {
+	one, two := &measuredProxy{name: "A", provider: "one"}, &measuredProxy{name: "A", provider: "two"}
+	fresh := &measuredProxy{name: "A", provider: "one"}
+	if got := heirOf(one, []C.Proxy{two, fresh}); got != C.Proxy(fresh) {
+		t.Fatal("the node is not found among namesakes")
+	}
+	if heirOf(one, []C.Proxy{two}) != nil || heirOf(nil, []C.Proxy{two}) != nil {
+		t.Fatal("another node was taken for it")
+	}
+	if got := heirOf(one, []C.Proxy{fresh, one}); got != C.Proxy(one) {
+		t.Fatal("the object itself comes first")
+	}
+}
+
+// The first check after an update finds the node dead before any connection
+// goes through the group: the group has left it all the same.
+func TestFallbackFollowsANodeThatDiedAfterAnUpdate(t *testing.T) {
+	a, b := askedNode("A", "192.0.2.1", true), askedNode("B", "192.0.2.2", true)
+	provider := &probingProvider{proxies: []C.Proxy{a, b}, version: 1}
+	group, err := NewFallback(GroupCommonOption{Name: "fb", URL: "http://probe.invalid/"}, FallbackOption{}, a, []P.ProxyProvider{provider})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endSeries(t, group.GroupBase)
+	group.findAliveProxy(false)
+	fresh, freshB := updated(a), updated(b)
+	provider.replace(fresh, freshB)
+	fresh.dead.Store(true)
+	if got := group.findAliveProxy(false); got != C.Proxy(freshB) {
+		t.Fatalf("chosen %s, want B", got.Name())
+	}
+	if node, _ := followed(group.GroupBase); node != C.Proxy(fresh) {
+		t.Fatalf("a series of %v, want one of the new A", node)
+	}
+}

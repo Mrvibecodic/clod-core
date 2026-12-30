@@ -291,29 +291,9 @@ func (u *URLTest) pick(touch bool) (C.Proxy, bool) {
 			}
 		}
 
-		// Find the current node in the whole list, the first place included:
-		// the same object if it is still there, otherwise the object with its
-		// name from the same provider — a provider update replaced it and
-		// handed it the old object's checks. A namesake from another provider
-		// is another server: if the node is gone, the choice is made afresh.
-		var current C.Proxy
-		if u.fastNode != nil {
-			for _, proxy := range proxies {
-				if proxy == u.fastNode {
-					current = proxy
-					break
-				}
-			}
-			if current == nil {
-				provider := u.fastNode.ProxyInfo().ProviderName
-				for _, proxy := range proxies {
-					if proxy.Name() == u.fastNode.Name() && proxy.ProxyInfo().ProviderName == provider {
-						current = proxy
-						break
-					}
-				}
-			}
-		}
+		// The current node is looked for in the whole list, the first place
+		// included. If it is gone, the choice is made afresh.
+		current := heirOf(u.fastNode, proxies)
 		fastNotExist := current == nil
 		if current != nil {
 			u.fastNode = current
@@ -321,7 +301,7 @@ func (u *URLTest) pick(touch bool) (C.Proxy, bool) {
 
 		// A node on probation is no candidate unless the group is on it
 		// already or no other node is alive.
-		probation := u.onProbation()
+		probation := heirOf(u.onProbation(), proxies)
 		if probation == u.fastNode || len(aliveBut(proxies, probation, u.testUrl)) == 0 {
 			probation = nil
 		}

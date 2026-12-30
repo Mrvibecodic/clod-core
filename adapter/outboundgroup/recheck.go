@@ -36,7 +36,7 @@ type series struct {
 func (gb *GroupBase) leftDead(p C.Proxy, d doubt) {
 	gb.noteLeave(p)
 	gb.recheckMux.Lock()
-	following := gb.series != nil && gb.series.node == p
+	following := gb.series != nil && sameNode(gb.series.node, p)
 	gb.recheckMux.Unlock()
 	if !following {
 		gb.recheck(p, d, recheckPauses, recheckControlPauses)
@@ -112,7 +112,7 @@ func (gb *GroupBase) follow(s *series, d doubt, pauses, controls []time.Duration
 			return true
 		}
 		gb.recheckMux.Lock()
-		s.probation = gb.returned != s.node || !time.Now().Before(gb.returnGuardUntil)
+		s.probation = !sameNode(gb.returned, s.node) || !time.Now().Before(gb.returnGuardUntil)
 		guarded := !s.probation
 		gb.recheckMux.Unlock()
 		if guarded {
@@ -160,12 +160,19 @@ func (gb *GroupBase) probeUntil(alive bool, s *series, d doubt, pauses []time.Du
 }
 
 // following reports whether s is still the group's latest series and its node
-// still one of the group's.
+// still one of the group's. The series goes on over the object that has
+// replaced the node.
 func (gb *GroupBase) following(s *series) bool {
 	gb.recheckMux.Lock()
-	latest := gb.series == s
-	gb.recheckMux.Unlock()
-	return latest && gb.hasNode(s.node)
+	defer gb.recheckMux.Unlock()
+	if gb.series != s {
+		return false
+	}
+	node := heirOf(s.node, gb.GetProxies(false))
+	if node != nil {
+		s.node = node
+	}
+	return node != nil
 }
 
 // probeBudget is how long a check of the group gives a probe of ProbeNode at
@@ -196,7 +203,7 @@ func (gb *GroupBase) recheckTurn(p C.Proxy, d doubt, seen time.Time) time.Time {
 func (gb *GroupBase) noteLeave(p C.Proxy) {
 	gb.recheckMux.Lock()
 	defer gb.recheckMux.Unlock()
-	if now := time.Now(); gb.returned == p && now.Sub(gb.returnedAt) < recheckReturnGuard && !now.Before(gb.returnGuardUntil) {
+	if now := time.Now(); sameNode(gb.returned, p) && now.Sub(gb.returnedAt) < recheckReturnGuard && !now.Before(gb.returnGuardUntil) {
 		gb.returnGuardUntil = now.Add(recheckReturnGuard)
 	}
 }
@@ -228,14 +235,23 @@ func (gb *GroupBase) onProbation() C.Proxy {
 	return gb.series.node
 }
 
-// hasNode reports whether p is one of the group's nodes.
-func (gb *GroupBase) hasNode(p C.Proxy) bool {
-	for _, proxy := range gb.GetProxies(false) {
+// sameNode reports whether p and q are one node: a provider update replaces
+// the objects of its nodes. A namesake from another provider is another server.
+func sameNode(p, q C.Proxy) bool {
+	return p == q || p != nil && q != nil && p.Name() == q.Name() && p.ProxyInfo().ProviderName == q.ProxyInfo().ProviderName
+}
+
+// heirOf is the object p goes by in the list, nil if it is not there.
+func heirOf(p C.Proxy, proxies []C.Proxy) (heir C.Proxy) {
+	for _, proxy := range proxies {
 		if proxy == p {
-			return true
+			return p
+		}
+		if heir == nil && sameNode(proxy, p) {
+			heir = proxy
 		}
 	}
-	return false
+	return heir
 }
 
 // The pause between the checks of the whole group that failed connections
