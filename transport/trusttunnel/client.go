@@ -44,6 +44,7 @@ type ClientOptions struct {
 
 type Client struct {
 	ctx              context.Context
+	cancel           context.CancelFunc
 	dialer           C.Dialer
 	dialOptions      DialOptionsFunc
 	server           string
@@ -56,8 +57,10 @@ type Client struct {
 }
 
 func NewClient(ctx context.Context, options ClientOptions) (client *Client, err error) {
+	ctx, cancel := context.WithCancel(ctx)
 	client = &Client{
 		ctx:         ctx,
+		cancel:      cancel,
 		dialer:      options.Dialer,
 		dialOptions: options.DialOptions,
 		server:      options.Server,
@@ -249,16 +252,12 @@ func (c *Client) ListenICMP(ctx context.Context) (*IcmpConn, error) {
 }
 
 func (c *Client) Close() error {
+	c.cancel() // ends the health check loop too
 	httputils.CloseTransport(c.roundTripper)
 	if c.healthCheckTimer != nil {
 		c.healthCheckTimer.Stop()
 	}
 	return nil
-}
-
-func (c *Client) ResetConnections() {
-	httputils.CloseTransport(c.roundTripper)
-	c.resetHealthCheckTimer()
 }
 
 func (c *Client) HealthCheck(ctx context.Context) error {
@@ -331,13 +330,15 @@ func (c *PoolClient) ListenICMP(ctx context.Context) (*IcmpConn, error) {
 	return transport.ListenICMP(ctx)
 }
 
-// ResetNetwork closes the connections of every pooled client. Unlike Close it
-// keeps the clients, so their health check loops are not left behind.
+// ResetNetwork closes the pooled clients: a closed HTTP/3 one opens no new
+// connection, so the next stream gets a client of its own.
 func (c *PoolClient) ResetNetwork() {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	for _, t := range c.clients {
-		t.ResetConnections()
+	clients := c.clients
+	c.clients = nil
+	c.mutex.Unlock()
+	for _, t := range clients {
+		_ = t.Close()
 	}
 }
 

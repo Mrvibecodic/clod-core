@@ -80,7 +80,7 @@ func (t *TrustTunnel) ProxyInfo() C.ProxyInfo {
 }
 
 // ResetNetwork closes the pooled connections of the network the device has
-// left; the pooled clients stay and dial new ones.
+// left; the next streams dial new ones.
 func (t *TrustTunnel) ResetNetwork() {
 	t.client.ResetNetwork()
 }

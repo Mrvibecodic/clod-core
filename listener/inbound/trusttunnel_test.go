@@ -52,6 +52,8 @@ func testInboundTrustTunnel(t *testing.T, inboundOptions inbound.TrustTunnelOpti
 	defer out.Close()
 
 	tunnel.DoTest(t, out)
+	out.ResetNetwork()
+	tunnel.DoTest(t, out)
 }
 
 func testInboundTrustTunnelTLS(t *testing.T, quic bool) {
