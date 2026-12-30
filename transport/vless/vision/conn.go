@@ -46,6 +46,7 @@ type Conn struct {
 	writeFilterApplicationData bool
 	writeDirect                bool
 	writeOnceUserUUID          []byte
+	writeRecords               recordTracker
 }
 
 func (vc *Conn) Read(b []byte) (int, error) {
@@ -201,19 +202,30 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 		}
 
 		vc.FilterTLS(buffer.Bytes())
+		end := vc.writeRecords.advance(buffer.Bytes())
+		// The switch must not cut an inner record: its halves would go one inside
+		// the outer TLS and the other past it.
+		recordEnds := vc.isTLS && end > 0
+		var rest []byte
+		if recordEnds && end < buffer.Len() {
+			rest = bytes.Clone(buffer.From(end))
+			buffer.Truncate(end)
+		}
 		buffers := vc.ReshapeBuffer(buffer)
 		applyPadding := true
 		for i, buffer := range buffers {
 			command := commandPaddingContinue
 			if applyPadding {
-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
-					command = commandPaddingEnd
-					if vc.enableXTLS {
-						command = commandPaddingDirect
-						vc.writeDirect = true
+				if recordEnds {
+					if i == len(buffers)-1 {
+						command = commandPaddingEnd
+						if vc.enableXTLS {
+							command = commandPaddingDirect
+							vc.writeDirect = true
+						}
+						vc.writeFilterApplicationData = false
+						applyPadding = false
 					}
-					vc.writeFilterApplicationData = false
-					applyPadding = false
 				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
 					command = commandPaddingEnd
 					vc.writeFilterApplicationData = false
@@ -232,6 +244,9 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 				log.Debugln("XTLS Vision direct write start")
 				//time.Sleep(5 * time.Millisecond)
 			}
+		}
+		if len(rest) > 0 {
+			_, err = vc.ExtendedWriter.Write(rest)
 		}
 		return err
 	}
