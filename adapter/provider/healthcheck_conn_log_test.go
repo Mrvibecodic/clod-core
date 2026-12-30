@@ -97,7 +97,7 @@ func notFoundServer(t *testing.T) int {
 	return port
 }
 
-func keptVless(t *testing.T, network string, port int, change func(*outbound.VlessOption)) (*outbound.Vless, *adapter.Proxy) {
+func keptVless(t *testing.T, network string, port int, change func(*outbound.VlessOption)) (outbound.ProxyAdapter, *adapter.Proxy) {
 	t.Helper()
 	option := outbound.VlessOption{
 		Name: "node", Server: "127.0.0.1", Port: port, UUID: "11111111-1111-4111-8111-111111111111",
@@ -110,10 +110,11 @@ func keptVless(t *testing.T, network string, port int, change func(*outbound.Vle
 	if change != nil {
 		change(&option)
 	}
-	node, err := outbound.NewVless(option)
+	vless, err := outbound.NewVless(option)
 	if err != nil {
 		t.Fatal(err)
 	}
+	node := outbound.NewAutoCloseProxyAdapter(vless)
 	t.Cleanup(func() { _ = node.Close() })
 	return node, adapter.NewProxy(node)
 }
@@ -131,7 +132,7 @@ func failedProbe(t *testing.T, proxy *adapter.Proxy) string {
 	return result.String()
 }
 
-func openStream(t *testing.T, node *outbound.Vless) {
+func openStream(t *testing.T, node outbound.ProxyAdapter) {
 	t.Helper()
 	conn, err := node.DialContext(context.Background(), &C.Metadata{Host: "example.com", DstPort: 80})
 	if err != nil {
@@ -197,7 +198,7 @@ func TestAFailedProbeSaysThatTheLimitKeptItFromANewConnection(t *testing.T) {
 			node, proxy := keptVless(t, network, silentServer(t, handshakes), nil)
 			for i := 0; i < 3; i++ {
 				openStream(t, node)
-				if i < 2 && !node.RetireConns() {
+				if i < 2 && !retireConns(proxy) {
 					t.Fatal("the connection was not set aside")
 				}
 			}
@@ -224,7 +225,7 @@ func TestAFailedProbeAtTheLimitTellsOfTheConnectionItDialed(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				openStream(t, node)
 				time.Sleep(200 * time.Millisecond)
-				if !node.RetireConns() {
+				if !retireConns(proxy) {
 					t.Fatal("the connection was not set aside")
 				}
 			}
@@ -299,10 +300,12 @@ func TestAFailedProbeKeepsSilentOfConnectionsItDoesNotKnow(t *testing.T) {
 // frontedNode is a node of another kind that reaches its server through a
 // VLESS node with the context of the probe.
 type frontedNode struct {
-	*outbound.Vless
+	outbound.ProxyAdapter
 }
 
 func (frontedNode) Type() C.AdapterType { return C.Tuic }
+
+func (frontedNode) KeepsConns() bool { return true }
 
 func TestAFailedProbeDoesNotTellOfTheConnectionOfItsFrontNode(t *testing.T) {
 	front, _ := keptVless(t, "grpc", closedPort(t), nil)

@@ -4,14 +4,16 @@ import (
 	"context"
 	"net"
 	"testing"
-
-	C "github.com/metacubex/mihomo/constant"
 )
 
 type grpcNode interface {
 	dialContext(ctx context.Context) (net.Conn, error)
-	SpareConn() C.SpareConn
-	Close() error
+	ProxyAdapter
+}
+
+// kept is the node as the core holds it, without the finalizer that closes it.
+func kept(node ProxyAdapter) *autoCloseProxyAdapter {
+	return &autoCloseProxyAdapter{ProxyAdapter: node}
 }
 
 func TestGrpcNodesFollowThePin(t *testing.T) {
@@ -38,7 +40,7 @@ func TestGrpcNodesFollowThePin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			spare := node.SpareConn()
+			spare := kept(node).SpareConn()
 			if spare == nil {
 				t.Fatal("no spare connection beside one in use")
 			}
@@ -49,7 +51,7 @@ func TestGrpcNodesFollowThePin(t *testing.T) {
 			}
 			defer over.Close()
 			_ = first.Close()
-			if node.SpareConn() != nil {
+			if kept(node).SpareConn() != nil {
 				t.Fatal("the stream for the spare connection went over the one in use")
 			}
 		})
