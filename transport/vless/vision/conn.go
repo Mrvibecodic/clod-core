@@ -12,6 +12,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/transport/vless/encryption"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -27,9 +28,11 @@ type Conn struct {
 	userUUID uuid.UUID
 
 	// [*tls.Conn] or other tls-like [net.Conn]'s internal variables
-	netConn  net.Conn      // tlsConn.NetConn()
-	input    *bytes.Reader // &tlsConn.input or nil
-	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
+	netConn net.Conn // tlsConn.NetConn()
+	// its connection may be replaced until the first answer
+	encryption *encryption.CommonConn
+	input      *bytes.Reader // &tlsConn.input or nil
+	rawInput   *bytes.Buffer // &tlsConn.rawInput or nil
 
 	packetsToFilter            int
 	isTLS                      bool
@@ -172,7 +175,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			}
 			if vc.input == nil && vc.rawInput == nil {
 				vc.readProcess = false
-				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
+				vc.ExtendedReader = N.NewExtendedReader(vc.rawConn())
 				log.Debugln("XTLS Vision direct read start")
 			}
 			if needReturn {
@@ -240,7 +243,7 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 				return
 			}
 			if command == commandPaddingDirect {
-				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
+				vc.ExtendedWriter = N.NewExtendedWriter(vc.rawConn())
 				log.Debugln("XTLS Vision direct write start")
 				//time.Sleep(5 * time.Millisecond)
 			}
@@ -256,13 +259,20 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 	return vc.ExtendedWriter.WriteBuffer(buffer)
 }
 
+func (vc *Conn) rawConn() net.Conn {
+	if vc.encryption != nil {
+		return vc.encryption.RawConn()
+	}
+	return vc.netConn
+}
+
 func (vc *Conn) FrontHeadroom() int {
 	fontHeadroom := PaddingHeaderLen - uuid.Size
 	if vc.readFilterUUID || vc.writeOnceUserUUID != nil {
 		fontHeadroom = PaddingHeaderLen
 	}
-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
-		if abs := N.CalculateFrontHeadroom(vc.netConn) - N.CalculateFrontHeadroom(vc.Conn); abs > 0 {
+	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.rawConn()
+		if abs := N.CalculateFrontHeadroom(vc.rawConn()) - N.CalculateFrontHeadroom(vc.Conn); abs > 0 {
 			fontHeadroom += abs
 		}
 	}
@@ -271,8 +281,8 @@ func (vc *Conn) FrontHeadroom() int {
 
 func (vc *Conn) RearHeadroom() int {
 	rearHeadroom := 500 + 900
-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
-		if abs := N.CalculateRearHeadroom(vc.netConn) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
+	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.rawConn()
+		if abs := N.CalculateRearHeadroom(vc.rawConn()) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
 			rearHeadroom += abs
 		}
 	}
@@ -290,7 +300,7 @@ func (vc *Conn) NeedAdditionalReadDeadline() bool {
 func (vc *Conn) Upstream() any {
 	if vc.writeDirect ||
 		vc.readLastCommand == commandPaddingDirect {
-		return vc.netConn
+		return vc.rawConn()
 	}
 	return vc.Conn
 }
@@ -320,7 +330,7 @@ func (vc *Conn) WriterReplaceable() bool {
 
 func (vc *Conn) Close() error {
 	if vc.ReaderReplaceable() || vc.WriterReplaceable() { // ignore send closeNotify alert in tls.Conn
-		return vc.netConn.Close()
+		return vc.rawConn().Close()
 	}
 	return vc.Conn.Close()
 }

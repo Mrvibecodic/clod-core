@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
 
 	"github.com/metacubex/blake3"
@@ -31,6 +32,7 @@ type CommonConn struct {
 	PeerPadding []byte
 	rawInput    bytes.Buffer // PeerInBytes
 	input       bytes.Reader // PeerCache
+	early       atomic.Pointer[earlyData]
 }
 
 func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
@@ -40,11 +42,14 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 	}
 }
 
-func (c *CommonConn) CloseWrite() error {
-	return N.CloseWrite(c.Conn)
+func (c *CommonConn) Write(b []byte) (int, error) {
+	if e := c.early.Load(); e != nil {
+		return c.writeEarly(e, b)
+	}
+	return c.write(b)
 }
 
-func (c *CommonConn) Write(b []byte) (int, error) {
+func (c *CommonConn) write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -68,16 +73,24 @@ func (c *CommonConn) Write(b []byte) (int, error) {
 		}
 		if c.PreWrite != nil {
 			headerAndData = append(c.PreWrite, headerAndData...)
-			c.PreWrite = nil
 		}
 		if _, err := c.Conn.Write(headerAndData); err != nil {
 			return 0, err
 		}
+		c.PreWrite = nil
 	}
 	return len(b), nil
 }
 
 func (c *CommonConn) Read(b []byte) (int, error) {
+	n, err := c.read(b)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		c.settleEarly()
+	}
+	return n, err
+}
+
+func (c *CommonConn) read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -115,11 +128,18 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 				c.Client.Expire = time.Now().Round(0) // expired
 			}
 			c.Client.RWLock.Unlock()
-			return 0, errors.New("new handshake needed")
+			if e := c.early.Load(); e != nil {
+				if err = c.repeatEarly(e, c.Client); err != nil {
+					return 0, err
+				}
+				return c.read(b)
+			}
+			return 0, errTicketRefused
 		}
 		return 0, err
 	}
 	c.Client = nil
+	c.settleEarly()
 	if c.rawInput.Cap() < l {
 		c.rawInput.Grow(l) // no need to use sync.Pool, because we are always reading
 	}
