@@ -29,6 +29,9 @@ const (
 	// a stream of them. Every such check in a row doubles the pause.
 	silencePause    = 30 * time.Second
 	silencePauseMax = 2 * time.Minute
+	// silenceRound is how long a round of checks may take: a probe younger
+	// than that may be one of the round that is running.
+	silenceRound = time.Minute
 )
 
 // silence is what a group knows of the connections its node left unanswered.
@@ -724,13 +727,18 @@ func (gb *GroupBase) askOf(p C.Proxy, d doubt, failed bool) {
 	}
 	first, more := witnesses(p, d.next(p))
 	if len(first) == 0 {
-		seen := lastProbe(p, d.url)
+		seen, fresh := lastProbe(p, d.url), time.Now().Add(-silenceRound)
 		gb.failedTesting.Store(false)
 		d.all()
+		written := !lastProbe(p, d.url).Equal(seen)
 		switch {
-		case lastProbe(p, d.url).Equal(seen):
-			// Another check of the group was running: this one did not start.
+		case !written && seen.After(fresh):
+			// A round that was running or has just ended stood for the
+			// check: it asked p before the doubt.
 			gb.asked(p, verdictNone, failed)
+		case !written:
+			// A round that nobody answers writes nothing down.
+			gb.asked(p, verdictNoNetwork, failed)
 		case p.AliveForTestUrl(d.url):
 			if d.hold != nil {
 				d.hold()

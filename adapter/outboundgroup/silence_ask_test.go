@@ -3,13 +3,17 @@ package outboundgroup
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -409,23 +413,6 @@ func TestAnAnswerOverANewerProbeIsNoVerdict(t *testing.T) {
 	}
 }
 
-// A check of the whole group that did not start, another one was running,
-// found nothing out: it leaves no pause.
-func TestACheckOfTheGroupThatDidNotStartLeavesNoPause(t *testing.T) {
-	a := askedNode("A", "192.0.2.1", false)
-	gb, provider, d := askedGroup(t, a)
-	gb.askOf(a, d, false)
-	if provider.checks.Load() != 1 {
-		t.Fatalf("checks of the group: %d", provider.checks.Load())
-	}
-	gb.silence.mu.Lock()
-	wait := time.Until(gb.silence.quietUntil)
-	gb.silence.mu.Unlock()
-	if wait > silenceAfter {
-		t.Fatalf("a check that did not reach the node left a pause of %s", wait)
-	}
-}
-
 // A node that refuses everything has no answer to give, and a group inside
 // the group answers for whatever node it is on: neither is asked beside the
 // node in doubt.
@@ -642,4 +629,79 @@ func TestALateFailureOfANodeTheGroupLeftAsksNothing(t *testing.T) {
 	if gb.silence.node != C.Proxy(b) {
 		t.Fatal("the group no longer counts the node it is on")
 	}
+}
+
+// The last live node is asked about by a check of the whole group. One that
+// nobody answers writes nothing, and the group waits as long as after any
+// other check that found no network.
+func TestTheLastNodeIsNotAskedAboutAllTheTimeWithoutANetwork(t *testing.T) {
+	a := askedNode("A", "192.0.2.1", false)
+	gb, _, d := askedGroup(t, a)
+	d.all = func() {}
+	for _, want := range []time.Duration{silencePause, 2 * silencePause} {
+		gb.askOf(a, d, false)
+		gb.silence.mu.Lock()
+		wait := time.Until(gb.silence.quietUntil).Round(time.Second)
+		gb.silence.mu.Unlock()
+		if wait != want {
+			t.Fatalf("the next check in %s, want %s", wait, want)
+		}
+	}
+}
+
+// hungNode opens connections unless it is down: then they hang.
+type hungNode struct {
+	C.ProxyAdapter
+	name string
+	down bool
+}
+
+func (n *hungNode) Name() string        { return n.name }
+func (n *hungNode) Type() C.AdapterType { return C.Vless }
+
+func (n *hungNode) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if n.down {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return n.ProxyAdapter.DialContext(ctx, metadata)
+}
+
+// The last live node had answered the round that was running, or had just
+// ended, when its connections failed: that says nothing of the network, and
+// the node is asked about again soon.
+func TestARoundThatHadAskedTheLastNodeIsNoOutage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+	t.Cleanup(server.Close)
+	a := adapter.NewProxy(&hungNode{ProxyAdapter: outbound.NewDirect(), name: "A"})
+	b := adapter.NewProxy(&hungNode{ProxyAdapter: outbound.NewDirect(), name: "B", down: true})
+	nodes := []C.Proxy{a, b}
+	pd, err := provider.NewCompatibleProvider("x", nodes, provider.NewHealthCheck(nodes, server.URL, 2000, 0, false, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pd.Close() })
+	gb := NewGroupBase(GroupBaseOption{Name: "auto", TestTimeout: 2000, Providers: []P.ProxyProvider{pd}})
+	d := doubt{url: server.URL, all: gb.healthCheck, next: func(but C.Proxy) []C.Proxy {
+		return aliveBut(gb.GetProxies(false), but, server.URL)
+	}}
+	soon := func(when string) {
+		t.Helper()
+		gb.failedOf(a, time.Now(), d)
+		gb.silence.mu.Lock()
+		defer gb.silence.mu.Unlock()
+		if wait := time.Until(gb.silence.failedQuietUntil); wait > silenceAfter {
+			t.Fatalf("%s: the next check in %s", when, wait)
+		}
+		gb.silence.failedQuietUntil = time.Time{}
+	}
+	pd.HealthCheck()
+	if !a.AliveForTestUrl(server.URL) || b.AliveForTestUrl(server.URL) {
+		t.Fatal("A is to be the last live node")
+	}
+	soon("right after a round")
+	time.Sleep(1100 * time.Millisecond)
+	go pd.HealthCheck()
+	time.Sleep(600 * time.Millisecond)
+	soon("during a round")
 }
