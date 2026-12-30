@@ -76,3 +76,23 @@ func TestApplyConfigParsesRuleSetsBeforeTheSuspension(t *testing.T) {
 		})
 	}
 }
+
+type closingProvider struct {
+	P.ProxyProvider
+	closed int
+}
+
+func (p *closingProvider) Close() error {
+	p.closed++
+	return nil
+}
+
+func TestAReloadClosesTheProvidersItReplaces(t *testing.T) {
+	kept, replaced := &closingProvider{}, &closingProvider{}
+	updateProxies(nil, map[string]P.ProxyProvider{"kept": kept, "replaced": replaced})
+	updateProxies(nil, map[string]P.ProxyProvider{"kept": kept, "replaced": &closingProvider{}})
+	if kept.closed != 0 || replaced.closed != 1 {
+		t.Fatalf("closed: kept %d, replaced %d", kept.closed, replaced.closed)
+	}
+	updateProxies(nil, nil)
+}
