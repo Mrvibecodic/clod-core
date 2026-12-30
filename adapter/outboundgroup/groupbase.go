@@ -94,10 +94,19 @@ func isServer(p C.Proxy) bool {
 	return ok
 }
 
-// groupAllHidden — p — группа, у которой скрыты все узлы: через неё отказ.
+// groupAllHidden — p — группа, у которой скрыты все узлы, в том числе внутри
+// вложенных групп: через неё отказ.
 func groupAllHidden(p C.Proxy) bool {
 	g, ok := p.Adapter().(ProxyGroup)
-	return ok && AllHidden(g.Proxies())
+	if !ok {
+		return false
+	}
+	for _, member := range g.Proxies() {
+		if member != hiddenReject && !groupAllHidden(member) {
+			return false
+		}
+	}
+	return true
 }
 
 // visibleFallback — куда идёт группа, когда её выбор скрыт: первый видимый

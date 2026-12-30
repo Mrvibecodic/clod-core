@@ -282,3 +282,30 @@ func TestAGroupWithEveryNodeHiddenIsSkipped(t *testing.T) {
 		t.Fatalf("показанная группа снова выбрана: %s", got)
 	}
 }
+
+// Скрыто всё внутри вложенной группы: внешняя отказывала бы, хотя следом
+// стоит группа, где видно хоть что-то.
+func TestANestedGroupWithEveryNodeHiddenIsSkipped(t *testing.T) {
+	group := func(name string, proxies ...C.Proxy) C.Proxy {
+		s := selector(proxies...)
+		s.Base = NewGroupBase(GroupBaseOption{Name: name, Type: C.Selector}).Base
+		return adapter.NewProxy(s)
+	}
+	outer := group("outer", group("inner", node("lte", 10)))
+	auto := group("auto", node("wifi", 20))
+	hide(t, "lte")
+	if got := selector(node("lte", 10), outer, auto).Now(); got != "auto" {
+		t.Fatalf("без выбора: %s", got)
+	}
+	picked := selector(outer, auto)
+	picked.ForceSet("outer")
+	if got := picked.Now(); got != "auto" {
+		t.Fatalf("выбранная группа, где всё скрыто: %s", got)
+	}
+	// Рядом со скрытым видна другая группа: внешняя остаётся.
+	picked = selector(group("outer", group("inner", node("lte", 10)), auto), node("NL", 30))
+	picked.ForceSet("outer")
+	if got := picked.Now(); got != "outer" {
+		t.Fatalf("группа, где видно не всё: %s", got)
+	}
+}
