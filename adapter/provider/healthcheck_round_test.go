@@ -194,7 +194,7 @@ func TestSilentRoundsCountFromTheFirstAndAnAnswerRestartsTheCount(t *testing.T) 
 
 	hc.check()
 	alive(true, "first silent round")
-	time.Sleep(roundSilenceLimit)
+	time.Sleep(roundSilenceLimit * 2 / 3)
 	hc.check()
 	alive(false, "silent past the limit since the first silent round")
 

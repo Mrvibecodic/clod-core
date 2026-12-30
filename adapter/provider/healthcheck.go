@@ -40,7 +40,10 @@ type HealthCheck struct {
 	proxies   []C.Proxy
 	// replaced says the list changed since a round last took it; round is
 	// closed when the running round ends, nil while none runs.
-	replaced       bool
+	replaced bool
+	// changed has a token while the list replaced last waits for a round to
+	// take it.
+	changed        chan struct{}
 	round          chan struct{}
 	roundEnd       time.Time
 	interval       time.Duration
@@ -78,6 +81,10 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
 	hc.mu.Lock()
 	hc.proxies = proxies
 	hc.replaced = true
+	select {
+	case hc.changed <- struct{}{}:
+	default:
+	}
 	hc.mu.Unlock()
 }
 
@@ -165,6 +172,10 @@ func (hc *HealthCheck) check() {
 	for len(hc.proxies) > 0 && hc.ctx.Err() == nil {
 		proxies := hc.proxies
 		hc.replaced = false
+		select {
+		case <-hc.changed:
+		default:
+		}
 		hc.mu.Unlock()
 		hc.runRound(proxies)
 		hc.mu.Lock()
@@ -178,6 +189,7 @@ func (hc *HealthCheck) check() {
 }
 
 func (hc *HealthCheck) runRound(all []C.Proxy) {
+	hc.forgetOldSilence()
 	proxies, head := C.ProbeFirstOrder(all)
 	id := utils.NewUUIDV4().String()
 	log.Debugln("Start New Health Checking {%s}", id)
@@ -217,6 +229,19 @@ func (hc *HealthCheck) runRound(all []C.Proxy) {
 	}
 	tally.reportDown(len(proxies))
 	log.Debugln("Finish A Health Checking {%s}", id)
+}
+
+// forgetOldSilence starts the count of silence anew when a scheduled round was
+// missed since the last one: rounds of an unused provider are skipped, and
+// nobody knows whether the network was there meanwhile.
+func (hc *HealthCheck) forgetOldSilence() {
+	missed := hc.interval * 3 / 2
+	if missed == 0 {
+		missed = roundSilenceLimit
+	}
+	if time.Since(hc.roundEnd) > missed {
+		hc.silentSince = time.Time{}
+	}
 }
 
 func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption, tally *probeTally, booked *sync.WaitGroup) {
@@ -287,11 +312,16 @@ func (hc *HealthCheck) checkOne(p C.Proxy, url, uid string, expectedStatus utils
 	if outcome == probePassed || outcome == probeRecovered || outcome == probeShared && result != nil && result.OK() {
 		tally.answered.Add(1)
 	}
-	if outcome == probeCancelled || outcome == probeShared {
+	if outcome == probeCancelled {
+		return
+	}
+	// A node another group's check is on is a node this round asked too: the
+	// two or more it takes to blame the network.
+	tally.askedNode(p)
+	if outcome == probeShared {
 		return
 	}
 	tally.total.Add(1)
-	tally.probedNode(p)
 	switch outcome {
 	case probeRecovered:
 		tally.recovered.Add(1)
@@ -359,7 +389,7 @@ func (hc *HealthCheck) lookAgain(order []C.Proxy, tally *probeTally) {
 	}
 	silent := tally.answered.Load() == 0
 	if silent {
-		if len(tally.probed) < 2 {
+		if len(tally.asked) < 2 {
 			for _, node := range held {
 				node.hold.replay(node.url)
 				if !node.p.AliveForTestUrl(node.url) {
@@ -379,6 +409,10 @@ func (hc *HealthCheck) lookAgain(order []C.Proxy, tally *probeTally) {
 		timer := time.NewTimer(roundRetryDelay)
 		select {
 		case <-timer.C:
+		case <-hc.changed:
+			// So it does when the list is replaced during the wait.
+			timer.Stop()
+			return
 		case <-hc.ctx.Done():
 			timer.Stop()
 			return
@@ -608,8 +642,7 @@ const (
 	probePassed
 	probeRecovered // the first probe stalled, the second passed
 	probeStalled   // both probes failed
-	probeRefused   // failed with nothing to retry: the probe URL cannot be used
-	probeFailed    // failed with no second probe: the node was dead or is slow
+	probeFailed    // failed with no second probe: the node was dead, or the probe URL cannot be used
 )
 
 // probeTally counts the outcomes of one health check round. Many nodes stalling
@@ -625,16 +658,16 @@ type probeTally struct {
 	mu   sync.Mutex
 	down map[string]string // node name: why its probe failed
 	held []heldNode        // live nodes whose probes failed, not recorded yet
-	// probed are the nodes the round probed itself, on any URL.
-	probed map[C.Proxy]struct{}
+	// asked are the nodes the round has an outcome of, on any URL.
+	asked map[C.Proxy]struct{}
 }
 
-func (t *probeTally) probedNode(p C.Proxy) {
+func (t *probeTally) askedNode(p C.Proxy) {
 	t.mu.Lock()
-	if t.probed == nil {
-		t.probed = map[C.Proxy]struct{}{}
+	if t.asked == nil {
+		t.asked = map[C.Proxy]struct{}{}
 	}
-	t.probed[p] = struct{}{}
+	t.asked[p] = struct{}{}
 	t.mu.Unlock()
 }
 
@@ -980,9 +1013,6 @@ func (hc *HealthCheck) probeOnce(p C.Proxy, recorder C.ProbeRecorder, url string
 			// An unusable probe URL or a dead node: no second probe.
 			log.Debugln("[Проба] %s: не отвечает (%s)", p.Name(), first.result)
 			recorder.RecordProbe(url, first.result)
-			if !first.result.Retryable() {
-				return probeRefused, first.result
-			}
 			return probeFailed, first.result
 		}
 		// A quick failure that may be a lost packet: the second probe still
@@ -1063,7 +1093,7 @@ func (hc *HealthCheck) probeOnce(p C.Proxy, recorder C.ProbeRecorder, url string
 			log.Debugln("[Проба] %s: не отвечает (%s), повторная проба тоже (%s)", p.Name(), first.result, second.result)
 			recorder.RecordProbe(url, second.result)
 			if !second.result.Retryable() {
-				return probeRefused, second.result
+				return probeFailed, second.result
 			}
 			return probeStalled, second.result
 		}
@@ -1138,6 +1168,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		ctx:            ctx,
 		ctxCancel:      cancel,
 		proxies:        proxies,
+		changed:        make(chan struct{}, 1),
 		url:            url,
 		timeout:        time.Duration(timeout) * time.Millisecond,
 		extra:          map[string]*extraOption{},
