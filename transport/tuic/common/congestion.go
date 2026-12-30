@@ -11,6 +11,11 @@ import (
 const (
 	DefaultStreamReceiveWindow     = 15728640 // 15 MB/s
 	DefaultConnectionReceiveWindow = 67108864 // 64 MB/s
+
+	// SharedConnectionReceiveWindow is for a connection that carries many
+	// downloads at once: data that one of them leaves unread counts toward the
+	// window of the connection, and a small one would stop all the others.
+	SharedConnectionReceiveWindow = 1 << 30
 )
 
 func SetCongestionController(quicConn *quic.Conn, cc string, cwnd int, profile string) {

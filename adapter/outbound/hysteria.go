@@ -21,6 +21,7 @@ import (
 	"github.com/metacubex/mihomo/transport/hysteria/pmtud_fix"
 	"github.com/metacubex/mihomo/transport/hysteria/transport"
 	hyUtils "github.com/metacubex/mihomo/transport/hysteria/utils"
+	"github.com/metacubex/mihomo/transport/tuic/common"
 
 	"github.com/metacubex/tls"
 
@@ -32,8 +33,7 @@ import (
 const (
 	mbpsToBps = 125000
 
-	DefaultStreamReceiveWindow     = 15728640 // 15 MB/s
-	DefaultConnectionReceiveWindow = 67108864 // 64 MB/s
+	DefaultStreamReceiveWindow = 15728640 // 15 MB/s
 
 	DefaultALPN        = "hysteria"
 	DefaultProtocol    = "udp"
@@ -204,8 +204,8 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		quicConfig.MaxStreamReceiveWindow = DefaultStreamReceiveWindow
 	}
 	if option.ReceiveWindow == 0 {
-		quicConfig.InitialConnectionReceiveWindow = DefaultConnectionReceiveWindow / 10
-		quicConfig.MaxConnectionReceiveWindow = DefaultConnectionReceiveWindow
+		quicConfig.InitialConnectionReceiveWindow = common.SharedConnectionReceiveWindow
+		quicConfig.MaxConnectionReceiveWindow = common.SharedConnectionReceiveWindow
 	}
 	if !quicConfig.DisablePathMTUDiscovery && pmtud_fix.DisablePathMTUDiscovery {
 		log.Infoln("hysteria: Path MTU Discovery is not yet supported on this platform")

@@ -23,11 +23,13 @@ func (c *Client) quicRoundTripper(tlsConfig *vmess.TLSConfig, congestionControlN
 	c.roundTripper = &http3.Transport{
 		TLSClientConfig: stdConfig,
 		QUICConfig: &quic.Config{
-			Versions:                   []quic.Version{quic.Version1},
-			MaxIdleTimeout:             DefaultQuicMaxIdleTimeout,
-			InitialStreamReceiveWindow: DefaultQuicStreamReceiveWindow,
-			DisablePathMTUDiscovery:    !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
-			Allow0RTT:                  false,
+			Versions:                       []quic.Version{quic.Version1},
+			MaxIdleTimeout:                 DefaultQuicMaxIdleTimeout,
+			InitialStreamReceiveWindow:     DefaultQuicStreamReceiveWindow,
+			InitialConnectionReceiveWindow: common.SharedConnectionReceiveWindow,
+			MaxConnectionReceiveWindow:     common.SharedConnectionReceiveWindow,
+			DisablePathMTUDiscovery:        !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
+			Allow0RTT:                      false,
 		},
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			err := tlsConfig.ECH.ClientHandle(ctx, tlsCfg)

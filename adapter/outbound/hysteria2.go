@@ -224,6 +224,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 	}
+	if option.InitialConnectionReceiveWindow == 0 && option.MaxConnectionReceiveWindow == 0 {
+		quicConfig.InitialConnectionReceiveWindow = common.SharedConnectionReceiveWindow
+		quicConfig.MaxConnectionReceiveWindow = common.SharedConnectionReceiveWindow
+	}
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
