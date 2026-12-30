@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/metacubex/mihomo/component/aside"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/http"
@@ -40,18 +41,16 @@ func (c *Client) pinned(ctx context.Context) (http.RoundTripper, error) {
 
 // SpareConn opens a new connection beside one that carries sessions and takes
 // more of them, another one of the pool each time. It returns nil when there
-// is none, when retireLimit replaced ones still carry theirs, and for a client
+// is none, when aside.Limit replaced ones still carry theirs, and for a client
 // without a pool or with one of its own for downloads.
 func (c *Client) SpareConn() C.SpareConn {
 	m := c.uploadManager
 	if m == nil || c.makeDownloadTransport != nil {
 		return nil
 	}
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if asideLocked(c, false) >= retireLimit {
+	if c.aside.Len(false) >= aside.Limit {
 		return nil
 	}
 	now := time.Now()
@@ -82,8 +81,6 @@ func (s *spareConn) Take() bool {
 
 func (s *spareConn) replace() bool {
 	m := s.client.uploadManager
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s.spare.isClosed() {
@@ -94,7 +91,7 @@ func (s *spareConn) replace() bool {
 			continue
 		}
 		m.entries[i] = s.spare
-		setAsideLocked(s.client, false, s.client.ctx.Done(), []*reuseEntry{s.kept})
+		s.client.aside.Add(false, s.client.closeWhenIdle, s.kept)
 		return true
 	}
 	return false

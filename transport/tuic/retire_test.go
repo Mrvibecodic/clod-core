@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/aside"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -60,8 +61,10 @@ func TestRetireTakesTheConnectionsOutOfThePool(t *testing.T) {
 func TestAConnectionSetAsideClosesWhenItCarriesNothing(t *testing.T) {
 	busy, taken, idle := &countedClient{}, &countedClient{}, &countedClient{}
 	busy.streams.Store(1)
-	taken.SetLastVisited(time.Now())
-	go closeWhenIdle([]Client{busy, taken, idle}, 10*time.Millisecond, 200*time.Millisecond, func(Client) {})
+	taken.SetLastVisited(time.Now().Add(200*time.Millisecond - retireGrace))
+	for _, client := range []*countedClient{busy, taken, idle} {
+		go closeWhenIdle(client, 10*time.Millisecond, 0)
+	}
 	if !closedSoon(idle) {
 		t.Fatal("the idle connection stayed open")
 	}
@@ -81,8 +84,8 @@ func TestAConnectionSetAsideClosesWhenItCarriesNothing(t *testing.T) {
 // more aside and the pool keeps the connection it has; once one of them
 // closes, Retire works again.
 func TestRetireKeepsAtMostTwoConnectionsSetAside(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 10 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 10 * time.Millisecond
 
 	pool := &PoolClient{}
 	first, second, third := &countedClient{}, &countedClient{}, &countedClient{}
@@ -130,7 +133,7 @@ func TestRetireKeepsAtMostTwoConnectionsSetAside(t *testing.T) {
 func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 	pool := &PoolClient{}
 	var streams []*countedClient
-	for i := 0; i < retireLimit+1; i++ {
+	for i := 0; i < aside.Limit+1; i++ {
 		c := &countedClient{}
 		c.streams.Store(1)
 		defer c.streams.Store(0)
@@ -168,8 +171,8 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 // ones, more than may be set aside together, the stream connection is set
 // aside and the packet ones stay in the pool, open.
 func TestRetireSetsTheStreamConnectionsAsideAndLeavesThePacketOnesThatDoNotFit(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 10 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 10 * time.Millisecond
 
 	pool := &PoolClient{}
 	stream, packets1, packets2 := &countedClient{}, &countedClient{}, &countedClient{}
@@ -194,8 +197,8 @@ func TestRetireSetsTheStreamConnectionsAsideAndLeavesThePacketOnesThatDoNotFit(t
 // fits and a packet connection beside it does not: the stream connection is
 // set aside, the packet one stays in the pool.
 func TestRetireLeavesThePacketConnectionWhenOnlyTheStreamConnectionFits(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 10 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 10 * time.Millisecond
 
 	pool := &PoolClient{}
 	first, stream, packets := &countedClient{}, &countedClient{}, &countedClient{}
@@ -224,8 +227,8 @@ func TestRetireLeavesThePacketConnectionWhenOnlyTheStreamConnectionFits(t *testi
 // does not keep the next stream connection from being set aside: the stream
 // connection goes, the new packet connection stays while it does not fit.
 func TestRetireOfTheNextStreamConnectionIsNotBlockedByALongPacketConnection(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 10 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 10 * time.Millisecond
 
 	pool := &PoolClient{}
 	stream, packets := &countedClient{}, &countedClient{}
@@ -246,9 +249,7 @@ func TestRetireOfTheNextStreamConnectionIsNotBlockedByALongPacketConnection(t *t
 	}
 	deadline := time.Now().Add(time.Second)
 	for {
-		retiredMu.Lock()
-		n := len(retired[pool])
-		retiredMu.Unlock()
+		n := setAside(pool)
 		if n == 1 {
 			break
 		}
@@ -307,44 +308,7 @@ func TestRetireOfTwoConnectionsLeavesNoRoomForMore(t *testing.T) {
 
 // setAside reports how many connections count as set aside for the pool.
 func setAside(pool *PoolClient) int {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
-	return len(retired[pool])
-}
-
-// CloseRetired closes the connections set aside, the busy ones too, and
-// leaves none counted: the next Retire is not held back by them.
-func TestCloseRetiredClosesTheConnectionsSetAside(t *testing.T) {
-	pool := &PoolClient{}
-	first, second := &countedClient{}, &countedClient{}
-	first.streams.Store(1)
-	second.streams.Store(1)
-	defer first.streams.Store(0)
-	defer second.streams.Store(0)
-	pool.tcpClients.PushFront(first)
-	pool.udpClients.PushFront(second)
-	if !pool.Retire() {
-		t.Fatal("the connections were not set aside")
-	}
-	if n := setAside(pool); n != 2 {
-		t.Fatalf("%d connections count as set aside, want 2", n)
-	}
-
-	pool.CloseRetired()
-	if !first.closed.Load() || !second.closed.Load() {
-		t.Fatalf("closed: the stream connection %v, the packet one %v", first.closed.Load(), second.closed.Load())
-	}
-	if n := setAside(pool); n != 0 {
-		t.Fatalf("%d connections count as set aside after CloseRetired, want none", n)
-	}
-
-	next := &countedClient{}
-	next.streams.Store(1)
-	defer next.streams.Store(0)
-	pool.tcpClients.PushFront(next)
-	if !pool.Retire() {
-		t.Fatal("Retire was held back by connections already closed")
-	}
+	return pool.aside.Len(true) + pool.aside.Len(false)
 }
 
 // Stream connections without a stream do not count toward the limit: with one
@@ -414,5 +378,38 @@ func TestResetNetworkClosesTheConnectionsSetAside(t *testing.T) {
 	}
 	if n := setAside(pool); n != 0 {
 		t.Fatalf("%d connections count as set aside after ResetNetwork, want none", n)
+	}
+}
+
+// visitedClient runs a hook as the pool marks it taken.
+type visitedClient struct {
+	countedClient
+	hook func()
+}
+
+func (c *visitedClient) SetLastVisited(at time.Time) {
+	if hook := c.hook; hook != nil {
+		c.hook = nil
+		hook()
+	}
+	c.countedClient.SetLastVisited(at)
+}
+
+// The pool hands a long idle connection to a stream, and Retire comes before
+// it is marked taken: it does not close under that stream.
+func TestAConnectionTakenAsItIsSetAsideStaysOpen(t *testing.T) {
+	pool, c := &PoolClient{}, &visitedClient{}
+	c.countedClient.SetLastVisited(time.Now().Add(-time.Minute))
+	pool.tcpClients.PushFront(c)
+	c.hook = func() {
+		pool.Retire()
+		time.Sleep(100 * time.Millisecond)
+	}
+	if pool.getClient(false) != Client(c) {
+		t.Fatal("another connection")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if c.closed.Load() {
+		t.Fatal("closed before the stream opened")
 	}
 }

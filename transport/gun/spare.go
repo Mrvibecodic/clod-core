@@ -3,6 +3,7 @@ package gun
 import (
 	"context"
 
+	"github.com/metacubex/mihomo/component/aside"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -27,13 +28,11 @@ func (c *Client) pinned(ctx context.Context) *Transport {
 
 // SpareConn opens a new connection beside one that carries streams, another
 // one of the pool each time. It returns nil when none does, or when
-// retireLimit replaced ones still carry theirs.
+// aside.Limit replaced ones still carry theirs.
 func (c *Client) SpareConn() C.SpareConn {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if asideLocked(c, false) >= retireLimit {
+	if c.aside.Len(false) >= aside.Limit {
 		return nil
 	}
 	for i, t := range c.transports {
@@ -55,20 +54,16 @@ func (s *spareConn) Spare(ctx context.Context) context.Context {
 
 func (s *spareConn) Take() bool {
 	c := s.client
-	retiredMu.Lock()
 	c.mutex.Lock()
 	for i, t := range c.transports {
-		if t != s.kept {
-			continue
+		if t == s.kept {
+			c.transports[i] = s.spare
+			c.aside.Add(false, (*Transport).closeAfterIdle, t)
+			c.mutex.Unlock()
+			return true
 		}
-		c.transports[i] = s.spare
-		c.mutex.Unlock()
-		c.setAsideLocked(false, s.kept)
-		retiredMu.Unlock()
-		return true
 	}
 	c.mutex.Unlock()
-	retiredMu.Unlock()
 	s.Drop()
 	return false
 }

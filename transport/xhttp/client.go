@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	"github.com/metacubex/mihomo/component/aside"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
@@ -255,6 +256,7 @@ type Client struct {
 	makeDownloadTransport TransportMaker
 	uploadManager         *ReuseManager
 	downloadManager       *ReuseManager
+	aside                 aside.Set[*reuseEntry]
 }
 
 func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport TransportMaker, hasReality bool) (*Client, error) {

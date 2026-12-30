@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/aside"
 )
 
 type watchedConn struct {
@@ -175,8 +177,8 @@ func TestAStreamOnItsWayToARetiredConnectionOpens(t *testing.T) {
 // more aside and the next stream goes over the current connection; once one
 // of them closes, Retire works again.
 func TestRetireKeepsAtMostTwoConnectionsSetAside(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 20 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 20 * time.Millisecond
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -296,7 +298,7 @@ func newWatchedClient(addr string, maxConnections int, conns *dialedConns) *Clie
 func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 	addr, streams := serveStreams(t)
 	var conns dialedConns
-	client := newWatchedClient(addr, retireLimit+1, &conns)
+	client := newWatchedClient(addr, aside.Limit+1, &conns)
 	defer client.Close()
 
 	open := func(n int32) {
@@ -308,11 +310,11 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 		t.Cleanup(func() { _ = conn.Close() })
 		waitFor(t, "the stream did not reach the server", func() bool { return streams.Load() == n })
 	}
-	for i := int32(1); i <= retireLimit+1; i++ {
+	for i := int32(1); i <= aside.Limit+1; i++ {
 		open(i)
 	}
-	if conns.len() != retireLimit+1 {
-		t.Fatalf("the pool holds %d connections, want %d", conns.len(), retireLimit+1)
+	if conns.len() != aside.Limit+1 {
+		t.Fatalf("the pool holds %d connections, want %d", conns.len(), aside.Limit+1)
 	}
 	if !client.Retire() {
 		t.Fatal("the pool was not set aside though nothing was set aside before")
@@ -324,8 +326,8 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 		t.Fatalf("%d connections are still current after Retire", current)
 	}
 
-	open(retireLimit + 2)
-	if conns.len() != retireLimit+2 {
+	open(aside.Limit + 2)
+	if conns.len() != aside.Limit+2 {
 		t.Fatalf("the stream after Retire went over %d connections, want a new one", conns.len())
 	}
 	if client.Retire() {
@@ -349,7 +351,7 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 func TestRetireOfTwoConnectionsLeavesNoRoomForMore(t *testing.T) {
 	addr, streams := serveStreams(t)
 	var conns dialedConns
-	client := newWatchedClient(addr, retireLimit, &conns)
+	client := newWatchedClient(addr, aside.Limit, &conns)
 	defer client.Close()
 
 	open := func(n int32) {
@@ -384,16 +386,16 @@ func TestRetireOfTwoConnectionsLeavesNoRoomForMore(t *testing.T) {
 // of them carry streams: the idle ones close at once, the busy one stays open
 // until its stream ends.
 func TestRetireOfAPoolWhereOnlyOneConnectionCarriesAStreamSetsItAllAside(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 20 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 20 * time.Millisecond
 
 	addr, streams := serveStreams(t)
 	var conns dialedConns
-	client := newWatchedClient(addr, retireLimit+1, &conns)
+	client := newWatchedClient(addr, aside.Limit+1, &conns)
 	defer client.Close()
 
 	var held []net.Conn
-	for i := int32(1); i <= retireLimit+1; i++ {
+	for i := int32(1); i <= aside.Limit+1; i++ {
 		conn, err := client.Dial()
 		if err != nil {
 			t.Fatal(err)
@@ -403,8 +405,8 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesAStreamSetsItAllAside(t *test
 		waitFor(t, "the stream did not reach the server", func() bool { return streams.Load() == n })
 	}
 	defer held[0].Close()
-	if conns.len() != retireLimit+1 {
-		t.Fatalf("the pool holds %d connections, want %d", conns.len(), retireLimit+1)
+	if conns.len() != aside.Limit+1 {
+		t.Fatalf("the pool holds %d connections, want %d", conns.len(), aside.Limit+1)
 	}
 	client.mutex.Lock()
 	pool := append([]*Transport(nil), client.transports...)
@@ -428,7 +430,7 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesAStreamSetsItAllAside(t *test
 	waitFor(t, "the idle connections set aside stayed open", func() bool {
 		return conns.at(1).closed.Load() && conns.at(2).closed.Load()
 	})
-	time.Sleep(5 * retireStep)
+	time.Sleep(5 * aside.Step)
 	if conns.at(0).closed.Load() {
 		t.Fatal("the connection set aside was closed under its stream")
 	}
@@ -438,9 +440,7 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesAStreamSetsItAllAside(t *test
 
 // setAside reports how many connections count as set aside for the client.
 func setAside(c *Client) int {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
-	return len(retired[c])
+	return c.aside.Len(true) + c.aside.Len(false)
 }
 
 // A connection set aside under a stream that goes on closes with its client,

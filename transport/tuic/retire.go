@@ -1,8 +1,9 @@
 package tuic
 
 import (
-	"sync"
 	"time"
+
+	"github.com/metacubex/mihomo/component/aside"
 
 	list "github.com/bahlo/generic-list-go"
 )
@@ -12,64 +13,30 @@ import (
 // stream and shows none yet.
 const retireGrace = 15 * time.Second
 
-// retireLimit is how many connections set aside a pool keeps open at most.
-// A node slow under load would have one set aside on every check, and long
-// streams keep each of them open: past the limit nothing more is set aside.
-const retireLimit = 2
-
-// retireStep is how often a connection set aside is looked at.
-var retireStep = time.Second
-
-var (
-	retiredMu sync.Mutex
-	// retired holds the connections each pool has set aside and not yet
-	// closed: their number is what counts toward retireLimit. A pool is
-	// dropped from it at zero, so it does not keep the pool alive.
-	retired = map[*PoolClient]map[Client]struct{}{}
-)
-
 // Retire has the next streams and packet sessions open over new connections
 // and reports whether there were connections to set aside. Those are left
 // alone: what runs over them goes on for as long as it likes, and each
 // connection closes when it carries nothing more. A connection that stalled
-// is not asked again, one that only lagged loses nothing. With nothing set
-// aside and still open, the stream connections are always set aside, however
-// many they are: a pool as large as the server asks for is set aside whole
-// once. Past that, nothing more is set aside and the streams go on as they did
-// while the connections set aside and still open, with the stream connections
-// that carry streams, would go past retireLimit. Those without a stream do not
-// count, here or below: they are set aside with the rest and close once
-// retireGrace has passed since they were last taken. The stream connections
-// come first: the packet connections are set aside with them only while that
-// keeps to retireLimit, first time or not, and stay where they are otherwise,
-// so a packet session that runs for minutes on a connection set aside does
-// not keep the next stream connections in place. A pool with packet
-// connections alone has them set aside if they fit.
+// is not asked again, one that only lagged loses nothing. See aside.Set.Full
+// for when none is set aside; connections without a stream do not count, here
+// or below. The stream connections come first: the packet connections are set
+// aside with them only while that keeps to aside.Limit, first time or not, and
+// stay where they are otherwise, so a packet session that runs for minutes on
+// a connection set aside does not keep the next stream connections in place. A
+// pool with packet connections alone has them set aside if they fit.
 func (t *PoolClient) Retire() bool {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
 	t.tcpClientsMutex.Lock()
 	defer t.tcpClientsMutex.Unlock()
 	t.udpClientsMutex.Lock()
 	defer t.udpClientsMutex.Unlock()
-	collect := func(clients *list.List[Client]) []Client {
-		var found []Client
-		for it := clients.Front(); it != nil; it = it.Next() {
-			if it.Value != nil {
-				found = append(found, it.Value)
-			}
-		}
-		return found
-	}
-	tcp, udp := collect(&t.tcpClients), collect(&t.udpClients)
+	tcp, udp := pooled(&t.tcpClients), pooled(&t.udpClients)
 	busy := 0
 	for _, client := range tcp {
 		if client.OpenStreams() > 0 {
 			busy++
 		}
 	}
-	n := len(retired[t])
-	if n > 0 && n+busy > retireLimit {
+	if t.aside.Full(busy) {
 		return false
 	}
 	var old []Client
@@ -77,64 +44,32 @@ func (t *PoolClient) Retire() bool {
 		t.tcpClients.Init()
 		old = append(old, tcp...)
 	}
-	if len(udp) > 0 && n+busy+len(udp) <= retireLimit {
+	if len(udp) > 0 && t.aside.Len(true)+busy+len(udp) <= aside.Limit {
 		t.udpClients.Init()
 		old = append(old, udp...)
 	}
 	if len(old) == 0 {
 		return false
 	}
-	set := retired[t]
-	if set == nil {
-		set = map[Client]struct{}{}
-		retired[t] = set
-	}
-	for _, client := range old {
-		set[client] = struct{}{}
-	}
-	go closeWhenIdle(old, retireStep, retireGrace, func(client Client) {
-		retiredMu.Lock()
-		// Gone already when CloseRetired closed it.
-		if set := retired[t]; set != nil {
-			delete(set, client)
-			if len(set) == 0 {
-				delete(retired, t)
-			}
-		}
-		retiredMu.Unlock()
-	})
+	t.aside.Add(true, closeWhenIdle, old...)
 	return true
 }
 
-// CloseRetired closes the connections the pool has set aside and leaves none
-// counted: each is closed as one in the pool is, so it goes once nothing runs
-// over it any more instead of waiting out retireGrace. They are no longer the
-// pool's to hand out, so whatever closes the pool's own leaves them open.
-func (t *PoolClient) CloseRetired() {
-	retiredMu.Lock()
-	set := retired[t]
-	delete(retired, t)
-	retiredMu.Unlock()
-	for client := range set {
-		client.Close()
+func pooled(clients *list.List[Client]) (found []Client) {
+	for it := clients.Front(); it != nil; it = it.Next() {
+		if it.Value != nil {
+			found = append(found, it.Value)
+		}
 	}
+	return found
 }
 
-// closeWhenIdle calls closed for each connection it closes.
-func closeWhenIdle(clients []Client, step, grace time.Duration, closed func(Client)) {
-	for len(clients) > 0 {
+func closeWhenIdle(client Client, step, _ time.Duration) {
+	// The first look comes a step later: a stream that has just taken the
+	// connection is yet to be seen on it.
+	for time.Sleep(step); client.OpenStreams() > 0 || time.Since(client.LastVisited()) <= retireGrace; {
 		time.Sleep(step)
-		kept := clients[:0]
-		for _, client := range clients {
-			if client.OpenStreams() <= 0 && time.Since(client.LastVisited()) > grace {
-				// Closing waits for a handshake in progress: not in the way
-				// of the others.
-				go client.Close()
-				closed(client)
-				continue
-			}
-			kept = append(kept, client)
-		}
-		clients = kept
 	}
+	// Closing waits for a handshake in progress.
+	go client.Close()
 }
