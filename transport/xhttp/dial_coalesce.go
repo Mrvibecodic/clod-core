@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -96,7 +97,7 @@ var coalescedAttemptTimeout = 2 * time.Second
 var coalescedTCPTimeout = 3 * time.Second
 
 // coalescedDialTimeout — предел попытки целиком, тот же, что у сессии: дольше
-// её ждать некому. Им же ограничен dial запроса, пришедшего в обход склейки.
+// её ждать некому.
 var coalescedDialTimeout = 5 * time.Second
 
 // coalescedBackupAfter — когда начинать запасной dial, если TCP ведущего ещё
@@ -123,8 +124,8 @@ type dialAttempt struct {
 	read   atomic.Int64 // сколько байтов прислал сервер
 	ended  atomic.Bool  // попытка закончилась: считать больше незачем
 
-	stop      <-chan struct{} // закрыт, когда транспорт закрывает свои соединения
 	slot      *spareSlot
+	gen       int           // поколение slot на старте попытки
 	wrote     chan struct{} // закрыт первой записью в соединение попытки
 	wroteOnce sync.Once
 	resolving atomic.Int32 // dial'ы попытки, которые сейчас ищут адрес сервера
@@ -137,8 +138,8 @@ func (a *dialAttempt) lookup() (done func()) {
 	return func() { a.resolving.Add(-1) }
 }
 
-func newDialAttempt(stop <-chan struct{}, slot *spareSlot) *dialAttempt {
-	return &dialAttempt{start: time.Now(), tcpUp: make(chan struct{}), stop: stop, slot: slot, wrote: make(chan struct{})}
+func newDialAttempt(slot *spareSlot) *dialAttempt {
+	return &dialAttempt{start: time.Now(), tcpUp: make(chan struct{}), slot: slot, gen: slot.generation(), wrote: make(chan struct{})}
 }
 
 func (a *dialAttempt) markUp() {
@@ -262,30 +263,15 @@ type coalescingTransport struct {
 	mu      sync.Mutex
 	leaders map[string]*leaderDial // по адресу, как ключ пула net/http
 
-	spares chan struct{} // закрывается в CloseIdleConnections
-	slot   *spareSlot
-	stage  *C.ConnStage
+	slot  spareSlot
+	stage *C.ConnStage
 }
 
 // CloseIdleConnections закрывает и соединения, которые простаивают вне пула
 // net/http (idleSpare): сам он их не видит.
 func (c *coalescingTransport) CloseIdleConnections() {
-	c.mu.Lock()
-	if c.spares != nil {
-		close(c.spares)
-		c.spares = nil
-	}
-	c.mu.Unlock()
+	c.slot.close()
 	c.Transport.CloseIdleConnections()
-}
-
-func (c *coalescingTransport) sparesStop() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.spares == nil {
-		c.spares = make(chan struct{})
-	}
-	return c.spares
 }
 
 // CoalesceDials оборачивает фабрику так, что у её HTTP/2-транспортов dial'ы
@@ -301,7 +287,7 @@ func CoalesceDials(mk TransportMaker) TransportMaker {
 		if !ok || t.DialTLSContext == nil || t.Protocols == nil || !t.Protocols.UnencryptedHTTP2() {
 			return rt
 		}
-		c := &coalescingTransport{Transport: t, slot: new(spareSlot), stage: C.NewConnStage()}
+		c := &coalescingTransport{Transport: t, stage: C.NewConnStage()}
 		dial := t.DialTLSContext
 		t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := c.dial(ctx, dial, network, addr)
@@ -329,10 +315,6 @@ func (c *coalescingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 func (c *coalescingTransport) dial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
 	rt, _ := ctx.Value(dialRoundTripKey{}).(*dialRoundTrip)
-	if rt == nil {
-		// Запрос пришёл в обход RoundTrip обёртки: склеивать не с чем.
-		return boundedDial(ctx, dial, network, addr)
-	}
 	gotConnc, retried, done := rt.startDial()
 	if done {
 		return nil, errCoalescedDialAbandoned
@@ -444,7 +426,7 @@ func (c *coalescingTransport) lead(ctx context.Context, l *leaderDial, rt *dialR
 		case <-stop:
 		}
 	}()
-	a := newDialAttempt(c.sparesStop(), c.slot)
+	a := newDialAttempt(&c.slot)
 	a.stage = c.stage
 	a.stage.Dial()
 	watched := make(chan struct{})
@@ -543,19 +525,42 @@ type dialResult struct {
 type spareSlot struct {
 	mu   sync.Mutex
 	conn net.Conn
+	gen  int // растёт с каждым закрытием транспорта
 }
 
-// put занимает место соединением conn; прежнее закрывается.
-func (s *spareSlot) put(conn net.Conn) {
-	if s == nil {
-		return
-	}
+func (s *spareSlot) generation() int {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+// put занимает место соединением conn; прежнее закрывается. Если транспорт с
+// поколения gen закрывался, соединению простаивать негде.
+func (s *spareSlot) put(conn net.Conn, gen int) bool {
+	s.mu.Lock()
+	if s.gen != gen {
+		s.mu.Unlock()
+		return false
+	}
 	old := s.conn
 	s.conn = conn
 	s.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
+	}
+	return true
+}
+
+// close закрывает соединение в стороне: его зовут под замком пула, а закрытие
+// может ждать.
+func (s *spareSlot) close() {
+	s.mu.Lock()
+	old := s.conn
+	s.conn = nil
+	s.gen++
+	s.mu.Unlock()
+	if old != nil {
+		go old.Close()
 	}
 }
 
@@ -572,9 +577,6 @@ func (c *closeOnce) Close() (err error) {
 }
 
 func (s *spareSlot) drop(conn net.Conn) {
-	if s == nil {
-		return
-	}
 	s.mu.Lock()
 	if s.conn == conn {
 		s.conn = nil
@@ -585,57 +587,25 @@ func (s *spareSlot) drop(conn net.Conn) {
 // idleSpare ждёт другой dial попытки, когда один уже отдал соединение, и
 // держит его соединение без дела idle, не отдавая net/http: в работе на
 // транспорт остаётся одно. Сам dial ограничен сроком попытки until. Закрытие
-// транспорта (a.stop) начатое рукопожатие не обрывает, но простаивать
+// транспорта (slot.close) начатое рукопожатие не обрывает, но простаивать
 // соединению после него негде; оборванная попытка (ctx) обрывает и dial.
 func idleSpare(ctx context.Context, a *dialAttempt, results <-chan dialResult, cancel context.CancelFunc, until time.Time, idle time.Duration) {
 	defer cancel()
-	limit := time.NewTimer(time.Until(until))
-	defer limit.Stop()
-	stop, keep := a.stop, true
-	var r dialResult
-	cut := func() {
-		cancel()
-		keep = false
-		r = <-results
-	}
-wait:
-	for {
-		select {
-		case r = <-results:
-			break wait
-		case <-stop:
-			stop, keep = nil, false
-		case <-limit.C:
-			cut()
-			break wait
-		case <-ctx.Done():
-			cut()
-			break wait
-		}
-	}
+	limit := time.AfterFunc(time.Until(until), cancel)
+	r := <-results
+	inTime := limit.Stop()
 	if r.conn == nil {
 		return
 	}
 	spare := &closeOnce{Conn: r.conn}
 	defer spare.Close()
-	if !keep {
+	if !inTime || ctx.Err() != nil || !a.slot.put(spare, a.gen) {
 		return
 	}
-	a.slot.put(spare)
 	defer a.slot.drop(spare)
-	gone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, r.conn)
-		close(gone)
-	}()
-	rest := time.NewTimer(idle)
-	defer rest.Stop()
-	select {
-	case <-gone:
-	case <-rest.C:
-	case <-a.stop:
-	case <-ctx.Done():
-	}
+	defer time.AfterFunc(idle, func() { _ = spare.Close() }).Stop()
+	defer contextutils.AfterFunc(ctx, func() { _ = spare.Close() })()
+	_, _ = io.Copy(io.Discard, spare)
 }
 
 // dialWithBackup дозванивается, а если за coalescedBackupAfter TCP не
@@ -777,10 +747,4 @@ func (g *guardedDial) run(ctx context.Context, timeout time.Duration, dial func(
 		_ = conn.Close()
 	}
 	return nil, reason
-}
-
-// boundedDial ограничивает dial сроком coalescedDialTimeout.
-func boundedDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
-	g, ctx := newGuardedDial(ctx)
-	return g.run(ctx, coalescedDialTimeout, dial, network, addr)
 }
