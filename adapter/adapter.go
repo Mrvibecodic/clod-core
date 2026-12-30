@@ -318,6 +318,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			}
 			return
 		}
+		// A probe its caller gave up says nothing about the node.
+		if err != nil && ctx.Err() == context.Canceled {
+			return
+		}
 		p.recordURLTest(url, t, err, satisfied, time.Now(), time.Since(began))
 	}()
 
