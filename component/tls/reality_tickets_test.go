@@ -352,6 +352,54 @@ func TestRealityTicketNotOfferedWithoutRedial(t *testing.T) {
 	}
 }
 
+// The server's name may lead to several addresses, each with tickets of its own:
+// after one is refused the handshake is a full one wherever it goes.
+func TestRealityOffersNoTicketAfterARefusedOne(t *testing.T) {
+	session := helloTestTicket(t)
+	freshTickets(t)
+	config, _ := realityTestConfig(t, true)
+	fingerprint, _ := GetFingerprint("chrome")
+	hellos := make(chan []byte, 2)
+	dials := make([]func() net.Conn, 2)
+	for i := range dials {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			header := make([]byte, 5)
+			_, _ = io.ReadFull(conn, header)
+			body := make([]byte, binary.BigEndian.Uint16(header[3:]))
+			_, _ = io.ReadFull(conn, body)
+			hellos <- body
+		}()
+		dials[i] = func() net.Conn {
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tickets.push(ticketKey(context.Background(), conn, realityTestServerName, config, fingerprint), session)
+			return conn
+		}
+	}
+	conn := dials[0]()
+	defer conn.Close()
+	ctx := WithRedial(context.Background(), "", func(context.Context) (net.Conn, error) { return dials[1](), nil })
+	_, _ = GetRealityConn(ctx, conn, fingerprint, realityTestServerName, config)
+	if !slices.Contains(parseHello(t, <-hellos).ids(), 0x0029) {
+		t.Fatal("no ticket in the first hello")
+	}
+	if slices.Contains(parseHello(t, <-hellos).ids(), 0x0029) {
+		t.Fatal("a ticket again after a refused one")
+	}
+}
+
 func TestResumedHandshakeIsVerified(t *testing.T) {
 	verifier := &realityVerifier{}
 	if err := verifier.VerifyConnection(utls.ConnectionState{DidResume: true}); err != nil || !verifier.verified {
