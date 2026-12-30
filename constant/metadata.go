@@ -217,6 +217,7 @@ type Metadata struct {
 	SpecialRules string     `json:"specialRules"`
 	RemoteDst    string     `json:"remoteDestination"`
 	DSCP         uint8      `json:"dscp"`
+	UDPRoute     string     `json:"-"` // which of the routes of its local socket a UDP flow is
 
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
@@ -230,6 +231,11 @@ func (m *Metadata) RemoteAddress() string {
 
 func (m *Metadata) SourceAddress() string {
 	return net.JoinHostPort(m.SrcIP.String(), strconv.FormatUint(uint64(m.SrcPort), 10))
+}
+
+// SourceFlow tells apart the UDP flows of one local socket.
+func (m *Metadata) SourceFlow() string {
+	return m.SourceAddress() + " " + m.UDPRoute
 }
 
 func (m *Metadata) SourceAddrPort() netip.AddrPort {

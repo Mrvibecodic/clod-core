@@ -2,12 +2,12 @@ package tproxy
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/common/singleflight"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -27,11 +27,17 @@ func (c *packet) Data() []byte {
 // WriteBack opens a new socket binding `addr` to write UDP packet back
 func (c *packet) WriteBack(b []byte, addr net.Addr) (n int, err error) {
 	rAddr := addr.(*net.UDPAddr).AddrPort() // tunnel's handleUDPToLocal will ensure addr is *net.UDPAddr
-	tc, err := createOrGetLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
-	if err != nil {
-		return
+	for try := 0; try < 3; try++ {
+		var tc *net.UDPConn
+		tc, err = createOrGetLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
+		if err != nil {
+			return
+		}
+		n, err = tc.Write(b)
+		if !errors.Is(err, net.ErrClosed) { // another flow has just closed the socket they share
+			return
+		}
 	}
-	n, err = tc.Write(b)
 	return
 }
 
@@ -49,6 +55,9 @@ func (c *packet) InAddr() net.Addr {
 	return c.pc.LocalAddr()
 }
 
+// localConns has the replies of several flows wait for one socket.
+var localConns singleflight.Group[*net.UDPConn]
+
 // this function listen at rAddr and write to lAddr
 // for here, rAddr is the ip/port client want to access
 // lAddr is the ip/port client opened
@@ -56,37 +65,25 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
 	remote := rAddr.String()
 	local := lAddr.String()
 	natTable := tunnel.NatTable()
-	localConn := natTable.GetForLocalConn(local, remote)
-	// localConn not exist
-	if localConn == nil {
-		cond, loaded := natTable.GetOrCreateLockForLocalConn(local, remote)
-		if loaded {
-			cond.L.Lock()
-			cond.Wait()
-			// we should get localConn here
-			localConn = natTable.GetForLocalConn(local, remote)
-			if localConn == nil {
-				return nil, fmt.Errorf("localConn is nil, nat entry not exist")
-			}
-			cond.L.Unlock()
-		} else {
-			if cond == nil {
-				return nil, fmt.Errorf("cond is nil, nat entry not exist")
-			}
-			defer func() {
-				natTable.DeleteLockForLocalConn(local, remote)
-				cond.Broadcast()
-			}()
-			conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
-			if err != nil {
-				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
-				return nil, err
-			}
-			natTable.AddForLocalConn(local, remote, conn)
-			localConn = conn
-		}
+	if localConn := natTable.GetForLocalConn(local, remote); localConn != nil {
+		return localConn, nil
 	}
-	return localConn, nil
+	localConn, err, _ := localConns.Do(local+" "+remote, func() (*net.UDPConn, error) {
+		if localConn := natTable.GetForLocalConn(local, remote); localConn != nil {
+			return localConn, nil
+		}
+		conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
+		if err != nil {
+			log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
+			return nil, err
+		}
+		if !natTable.AddForLocalConn(local, remote, conn) {
+			_ = conn.Close()
+			return nil, errors.New("localConn is nil, nat entry not exist")
+		}
+		return conn, nil
+	})
+	return localConn, err
 }
 
 // this function listen at rAddr

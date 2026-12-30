@@ -26,7 +26,7 @@ type packetSender struct {
 
 // newPacketSender return a chan based C.PacketSender
 // It ensures that packets can be sent sequentially and without blocking
-func newPacketSender() C.PacketSender {
+func newPacketSender() *packetSender {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan C.PacketAdapter, senderCapacity)
 	return &packetSender{
@@ -149,6 +149,18 @@ func (s *packetSender) Close() {
 	s.dropAll()
 }
 
+// moveTo hands the packets not sent yet to another sender.
+func (s *packetSender) moveTo(sender C.PacketSender) {
+	for {
+		select {
+		case packet := <-s.ch:
+			sender.Send(packet)
+		default:
+			return
+		}
+	}
+}
+
 func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }
 
 func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) error {
@@ -165,14 +177,7 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
 	return nil
 }
 
-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
-	defer func() {
-		sender.Close()
-		_ = pc.Close()
-		closeAllLocalCoon(key)
-		natTable.Delete(key)
-	}()
-
+func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, oAddrPort netip.AddrPort, received func(from netip.AddrPort)) {
 	for {
 		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 		data, put, from, err := pc.WaitReadFrom()
@@ -196,6 +201,7 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
 
 		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
+		received(fromAddrPort)
 
 		_, err = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
 		if put != nil {

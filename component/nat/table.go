@@ -2,7 +2,6 @@ package nat
 
 import (
 	"net"
-	"sync"
 
 	"github.com/metacubex/mihomo/common/xsync"
 	C "github.com/metacubex/mihomo/constant"
@@ -13,18 +12,17 @@ type Table struct {
 }
 
 type entry struct {
-	PacketSender    C.PacketSender
+	PacketSource    C.PacketSource
 	LocalUDPConnMap xsync.Map[string, *net.UDPConn]
-	LocalLockMap    xsync.Map[string, *sync.Cond]
 }
 
-func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
-	item, loaded := t.mapping.LoadOrStoreFn(key, func() *entry {
+func (t *Table) GetOrCreate(key string, maker func() C.PacketSource) C.PacketSource {
+	item, _ := t.mapping.LoadOrStoreFn(key, func() *entry {
 		return &entry{
-			PacketSender: maker(),
+			PacketSource: maker(),
 		}
 	})
-	return item.PacketSender, loaded
+	return item.PacketSource
 }
 
 func (t *Table) Delete(key string) {
@@ -60,15 +58,6 @@ func (t *Table) RangeForLocalConn(lAddr string, f func(key string, value *net.UD
 	entry.LocalUDPConnMap.Range(f)
 }
 
-func (t *Table) GetOrCreateLockForLocalConn(lAddr, key string) (*sync.Cond, bool) {
-	entry, loaded := t.getEntry(lAddr)
-	if !loaded {
-		return nil, false
-	}
-	item, loaded := entry.LocalLockMap.LoadOrStoreFn(key, makeLock)
-	return item, loaded
-}
-
 func (t *Table) DeleteForLocalConn(lAddr, key string) {
 	entry, loaded := t.getEntry(lAddr)
 	if !loaded {
@@ -77,20 +66,8 @@ func (t *Table) DeleteForLocalConn(lAddr, key string) {
 	entry.LocalUDPConnMap.Delete(key)
 }
 
-func (t *Table) DeleteLockForLocalConn(lAddr, key string) {
-	entry, loaded := t.getEntry(lAddr)
-	if !loaded {
-		return
-	}
-	entry.LocalLockMap.Delete(key)
-}
-
 func (t *Table) getEntry(key string) (*entry, bool) {
 	return t.mapping.Load(key)
-}
-
-func makeLock() *sync.Cond {
-	return sync.NewCond(&sync.Mutex{})
 }
 
 // New return *Cache
