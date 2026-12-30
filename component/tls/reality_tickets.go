@@ -3,7 +3,6 @@ package tls
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -34,35 +33,12 @@ type ticketStore struct {
 
 func (s *ticketStore) offer(key string) *utls.ClientSessionState {
 	s.Lock()
-	if at, ok := s.failed[key]; ok {
-		if time.Since(at) < ticketBackoff {
-			s.Unlock()
-			return nil
-		}
-		delete(s.failed, key)
-	}
+	at, failed := s.failed[key]
 	s.Unlock()
-	for {
-		session := s.pop(key)
-		if session == nil || usableTicket(session) {
-			return session
-		}
+	if failed && time.Since(at) < ticketBackoff {
+		return nil
 	}
-}
-
-var usableTicket = usable
-
-func usable(session *utls.ClientSessionState) bool {
-	_, state, err := session.ResumptionState()
-	if err != nil || state == nil {
-		return false
-	}
-	b, err := state.Bytes()
-	if err != nil || len(b) < 2+12 || binary.BigEndian.Uint16(b) != utls.VersionTLS13 {
-		return false
-	}
-	useBy := time.Unix(int64(binary.BigEndian.Uint64(b[len(b)-12:])), 0)
-	return time.Now().Before(useBy)
+	return s.pop(key)
 }
 
 func (s *ticketStore) fail(key string) {
@@ -72,26 +48,13 @@ func (s *ticketStore) fail(key string) {
 	if s.failed == nil {
 		s.failed = make(map[string]time.Time)
 	}
-	now := time.Now()
-	if _, exists := s.failed[key]; !exists && len(s.failed) >= ticketServers {
-		for name, failedAt := range s.failed {
-			if now.Sub(failedAt) >= ticketBackoff {
-				delete(s.failed, name)
-			}
+	if _, again := s.failed[key]; !again && len(s.failed) >= ticketServers {
+		for k := range s.failed {
+			delete(s.failed, k)
+			break
 		}
 	}
-	if _, exists := s.failed[key]; !exists && len(s.failed) >= ticketServers {
-		var oldest string
-		var earliest time.Time
-		for name, failedAt := range s.failed {
-			if earliest.IsZero() || failedAt.Before(earliest) {
-				oldest, earliest = name, failedAt
-			}
-		}
-		delete(s.failed, oldest)
-		delete(s.sessions, oldest)
-	}
-	s.failed[key] = now
+	s.failed[key] = time.Now()
 }
 
 func (s *ticketStore) pop(key string) *utls.ClientSessionState {

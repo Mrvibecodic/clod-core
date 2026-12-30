@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -43,8 +44,8 @@ func helloTestTicket(t *testing.T) *utls.ClientSessionState {
 	addr, roots := helloTestServer(t, tls.VersionTLS13)
 	cache := &recordingCache{}
 	helloTestDial(t, "chrome", addr, &utls.Config{ServerName: "example.com", RootCAs: roots, ClientSessionCache: cache}, (*UConn).BuildHandshakeState)
-	if cache.session == nil || !usable(cache.session) {
-		t.Fatal("the server issued no usable TLS 1.3 ticket")
+	if cache.session == nil {
+		t.Fatal("the server issued no TLS 1.3 ticket")
 	}
 	return cache.session
 }
@@ -408,9 +409,6 @@ func TestResumedHandshakeIsVerified(t *testing.T) {
 }
 
 func TestTicketStore(t *testing.T) {
-	saved := usableTicket
-	usableTicket = func(*utls.ClientSessionState) bool { return true }
-	t.Cleanup(func() { usableTicket = saved })
 	store := &ticketStore{sessions: make(map[string][]*utls.ClientSessionState)}
 	a, b, c := &utls.ClientSessionState{}, &utls.ClientSessionState{}, &utls.ClientSessionState{}
 	store.push("s", a)
@@ -441,12 +439,22 @@ func TestTicketStore(t *testing.T) {
 	}
 }
 
-func TestUsableTicketIsAnUnexpiredTLS13Session(t *testing.T) {
-	session := helloTestTicket(t)
-	if !usable(session) {
-		t.Fatal("a fresh TLS 1.3 session is not usable")
+func TestFailedServersAreBounded(t *testing.T) {
+	store := &ticketStore{sessions: make(map[string][]*utls.ClientSessionState)}
+	for i := 0; i < ticketServers+10; i++ {
+		store.fail(strconv.Itoa(i))
 	}
-	ticket, state, err := session.ResumptionState()
+	if len(store.failed) != ticketServers || store.offer(strconv.Itoa(ticketServers+9)) != nil {
+		t.Fatalf("%d servers kept", len(store.failed))
+	}
+	if _, kept := store.failed[strconv.Itoa(ticketServers+9)]; !kept {
+		t.Fatal("the last one is not kept")
+	}
+}
+
+// An expired ticket leaves the hello as it is without one.
+func TestRealityHelloWithAnExpiredTicket(t *testing.T) {
+	ticket, state, err := helloTestTicket(t).ResumptionState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,8 +471,27 @@ func TestUsableTicketIsAnUnexpiredTLS13Session(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if usable(expired) {
-		t.Fatal("an expired session is usable")
+	for _, name := range []string{"chrome", "firefox", "edge"} {
+		for _, mlkem := range []bool{true, false} {
+			freshTickets(t)
+			config, _ := realityTestConfig(t, true)
+			config.SupportX25519MLKEM768 = mlkem
+			freshRaw, _ := realityTestHello(t, name, config)
+			tickets.push(realityTestTicketKey(t, name, config), expired)
+			raw, err := realityTestHello(t, name, config)
+			if errors.As(err, new(ticketFailure)) {
+				t.Errorf("%s mlkem %v: the failure is put down to the ticket: %v", name, mlkem, err)
+			}
+			lensFresh, lens := extensionLens(parseHello(t, freshRaw)), extensionLens(parseHello(t, raw))
+			if len(lens) != len(lensFresh) {
+				t.Errorf("%s mlkem %v: extensions %v, want %v", name, mlkem, lens, lensFresh)
+			}
+			for id, n := range lensFresh {
+				if !sameExtensionLen(name, id, lens[id], n) {
+					t.Errorf("%s mlkem %v: extension %#04x is %d bytes, want %d", name, mlkem, id, lens[id], n)
+				}
+			}
+		}
 	}
 }
 
