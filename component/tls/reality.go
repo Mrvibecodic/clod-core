@@ -54,7 +54,9 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 	if err != nil {
 		return nil, fmt.Errorf("REALITY: dialing again after a failed ticket: %w", err)
 	}
-	c, err = getRealityConnOnce(ctx, again, fingerprint, serverName, realityConfig)
+	// Another address of the server may have a ticket of its own: no redial, no
+	// ticket.
+	c, err = getRealityConnOnce(WithRedial(ctx, r.addr, nil), again, fingerprint, serverName, realityConfig)
 	if err != nil {
 		_ = again.Close()
 		return nil, err
