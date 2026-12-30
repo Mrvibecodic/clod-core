@@ -20,6 +20,15 @@ var recheckPauses = []time.Duration{15 * time.Second, 30 * time.Second, time.Min
 // series to take its answer instead of probing the node itself.
 const recheckFresh = 10 * time.Second
 
+// series is a run of probes of a node the group left.
+type series struct {
+	node C.Proxy
+	// probation: the node answers again and its control probes run. The
+	// group does not go to it for its speed, which its clean records would
+	// have it do long before the last one.
+	probation bool
+}
+
 // leftDead has p, a node the group left because it was found dead, probed
 // again ahead of the scheduled check. Only the last node left is probed. A
 // series that already follows p goes on as it is: a check that found p dead
@@ -27,10 +36,10 @@ const recheckFresh = 10 * time.Second
 func (gb *GroupBase) leftDead(p C.Proxy, d doubt) {
 	gb.noteLeave(p)
 	gb.recheckMux.Lock()
-	following := gb.recheckOf == p
+	following := gb.series != nil && gb.series.node == p
 	gb.recheckMux.Unlock()
 	if !following {
-		gb.recheck(p, d, recheckPauses)
+		gb.recheck(p, d, recheckPauses, recheckControlPauses)
 	}
 }
 
@@ -61,51 +70,102 @@ const recheckRestarts = 3
 // end it: the scheduled check and the checks of the group probe p as one of
 // many and do not follow it up. A probe of theirs that is fresh at a turn is
 // taken for the turn's own.
-func (gb *GroupBase) recheck(p C.Proxy, d doubt, pauses []time.Duration) {
-	gb.recheckEvery(p, d, pauses, recheckControlPauses, 0)
-}
-
-// recheckEvery starts the series of p, with controls the waits before the
-// control probes; see revived. A series started in place of another, after,
-// starts only if no newer one has taken that one's place, and only
-// recheckRestarts times in a row: a series started by a leave counts anew.
-func (gb *GroupBase) recheckEvery(p C.Proxy, d doubt, pauses []time.Duration, controls []time.Duration, after int32) {
+//
+// A group other than url-test takes p back as soon as it is alive. A url-test
+// group ranks a node by its last few probes, and the failures among them keep
+// it off a node that is back for minutes: control probes, after each of the
+// controls waits, that p all passes leave it none, and the group makes its
+// choice anew. One that fails starts the series over, recheckRestarts times
+// at most. A node with a failure still among the records it is ranked by, a
+// try a control probe needed included, is left to the scheduled checks. So is
+// one the group went back to this way and left dead again soon after, for
+// recheckReturnGuard from that leave.
+func (gb *GroupBase) recheck(p C.Proxy, d doubt, pauses, controls []time.Duration) {
 	if p.AliveForTestUrl(d.url) {
 		return
 	}
+	s := &series{node: p}
 	gb.recheckMux.Lock()
-	if after != 0 && gb.rechecks.Load() != after {
-		gb.recheckMux.Unlock()
-		return
-	}
-	if after == 0 {
-		gb.recheckRestarts = 0
-	} else if gb.recheckRestarts++; gb.recheckRestarts > recheckRestarts {
-		gb.recheckMux.Unlock()
-		log.Infoln("[Проба] %s: то отвечает, то нет — дальше его проверяет только плановая проверка", p.Name())
-		return
-	}
-	series := gb.rechecks.Add(1)
-	gb.recheckOf = p
-	// A probation belongs to the series it was found alive by.
-	gb.probation = nil
+	gb.series = s
 	gb.recheckMux.Unlock()
-	seen := lastProbe(p, d.url)
 	go func() {
-		defer gb.recheckEnded(series)
-		for _, pause := range pauses {
-			time.Sleep(pause)
-			if !gb.rechecking(p, series) {
-				return
-			}
-			seen = gb.recheckTurn(p, d, seen)
-			if p.AliveForTestUrl(d.url) {
-				log.Infoln("[Проба] %s снова отвечает", p.Name())
-				gb.revived(p, d, series, func() { gb.recheckEvery(p, d, pauses, controls, series) }, controls)
-				return
-			}
+		back := gb.follow(s, d, pauses, controls)
+		gb.recheckMux.Lock()
+		if gb.series == s {
+			gb.series = nil
+		}
+		gb.recheckMux.Unlock()
+		if back && d.again != nil {
+			d.again()
 		}
 	}()
+}
+
+// follow runs the series and reports whether the group takes the node back.
+func (gb *GroupBase) follow(s *series, d doubt, pauses, controls []time.Duration) bool {
+	for restarts := 0; ; restarts++ {
+		if !gb.probeUntil(true, s, d, pauses) {
+			return false
+		}
+		log.Infoln("[Проба] %s снова отвечает", s.node.Name())
+		if gb.Type() != C.URLTest {
+			return true
+		}
+		gb.recheckMux.Lock()
+		s.probation = gb.returned != s.node || !time.Now().Before(gb.returnGuardUntil)
+		guarded := !s.probation
+		gb.recheckMux.Unlock()
+		if guarded {
+			log.Infoln("[Проба] %s: недавно возвращался и упал — возврат теперь только по плановым проверкам", s.node.Name())
+			return false
+		}
+		failed := gb.probeUntil(false, s, d, controls)
+		gb.recheckMux.Lock()
+		s.probation = false
+		gb.recheckMux.Unlock()
+		if !gb.following(s) {
+			return false
+		}
+		if !failed {
+			if !cleanWindow(s.node, d.url) {
+				return false
+			}
+			gb.recheckMux.Lock()
+			gb.returned, gb.returnedAt, gb.returnGuardUntil = s.node, time.Now(), time.Time{}
+			gb.recheckMux.Unlock()
+			log.Infoln("[Проба] %s: контрольные пробы прошли, узел снова в выборе", s.node.Name())
+			return true
+		}
+		if restarts == recheckRestarts {
+			log.Infoln("[Проба] %s: то отвечает, то нет — дальше его проверяет только плановая проверка", s.node.Name())
+			return false
+		}
+	}
+}
+
+// probeUntil probes the node of s after each of the pauses until it is alive,
+// or dead, as asked, and reports whether it came to that.
+func (gb *GroupBase) probeUntil(alive bool, s *series, d doubt, pauses []time.Duration) bool {
+	seen := lastProbe(s.node, d.url)
+	for _, pause := range pauses {
+		time.Sleep(pause)
+		if !gb.following(s) {
+			return false
+		}
+		if seen = gb.recheckTurn(s.node, d, seen); s.node.AliveForTestUrl(d.url) == alive {
+			return true
+		}
+	}
+	return false
+}
+
+// following reports whether s is still the group's latest series and its node
+// still one of the group's.
+func (gb *GroupBase) following(s *series) bool {
+	gb.recheckMux.Lock()
+	latest := gb.series == s
+	gb.recheckMux.Unlock()
+	return latest && gb.hasNode(s.node)
 }
 
 // probeBudget is how long a check of the group gives a probe of ProbeNode at
@@ -130,102 +190,15 @@ func (gb *GroupBase) recheckTurn(p C.Proxy, d doubt, seen time.Time) time.Time {
 	return lastProbe(p, d.url)
 }
 
-// revived gives p, found alive again, back to the group. A url-test group
-// ranks a node by its last few probes, and the failures among them keep it
-// off a node that is back for minutes: control probes, after each of the
-// controls waits, that p all passes leave it none, and the group makes its
-// choice anew. A control probe that fails leaves p dead by its own record,
-// and the series starts over unless a newer one has taken its place. A node
-// that is up for a moment and down again is not gone back to: its failures
-// stay in the records the group ranks it by. Neither is one that passed the
-// control probes with a failure still among the records it is ranked by, a
-// try a control probe needed included: the scheduled checks rank it. Nor is
-// one that the group went back to this way and left dead again soon after,
-// for recheckReturnGuard from that leave: it gets no control probes then.
-// While its control probes run, p is on probation: the group does not go to
-// it for its speed, which its clean records would have it do long before
-// the last one.
-//
-// Any other group takes p back as soon as it is alive.
-func (gb *GroupBase) revived(p C.Proxy, d doubt, series int32, anew func(), controls []time.Duration) {
-	if gb.Type() == C.URLTest {
-		gb.recheckMux.Lock()
-		guarded := gb.returned == p && time.Now().Before(gb.returnGuardUntil)
-		if guarded && gb.rechecks.Load() == series {
-			gb.recheckRestarts = 0
-		}
-		gb.recheckMux.Unlock()
-		if guarded {
-			log.Infoln("[Проба] %s снова отвечает; недавно возвращался и упал — возврат теперь только по плановым проверкам", p.Name())
-			return
-		}
-		// Until the control probes are over the group does not go to p for
-		// its speed: three clean records are enough for that, and p would
-		// be gone back to before most of its control probes.
-		gb.recheckMux.Lock()
-		if gb.rechecks.Load() == series {
-			gb.probation, gb.probationOf = p, series
-		}
-		gb.recheckMux.Unlock()
-		defer gb.endProbation(series)
-		seen := lastProbe(p, d.url)
-		for _, pause := range controls {
-			time.Sleep(pause)
-			if !gb.rechecking(p, series) {
-				return
-			}
-			if seen = gb.recheckTurn(p, d, seen); !p.AliveForTestUrl(d.url) {
-				anew()
-				return
-			}
-		}
-		gb.recheckMux.Lock()
-		if gb.rechecks.Load() == series {
-			gb.recheckRestarts = 0
-		}
-		gb.recheckMux.Unlock()
-		gb.endProbation(series)
-		if !cleanWindow(p, d.url) {
-			return
-		}
-		gb.recheckMux.Lock()
-		gb.returned, gb.returnedAt, gb.returnGuardUntil = p, time.Now(), time.Time{}
-		gb.recheckMux.Unlock()
-		log.Infoln("[Проба] %s: контрольные пробы прошли, узел снова в выборе", p.Name())
-	}
-	if d.again != nil {
-		d.again()
-	}
-}
-
 // noteLeave notes that the group leaves p dead. A leave of the node the group
 // went back to through control probes, within recheckReturnGuard of that
-// return, starts the guard: see revived. A node a provider update has taken
-// out of the group is forgotten.
+// return, starts the guard: see recheck.
 func (gb *GroupBase) noteLeave(p C.Proxy) {
 	gb.recheckMux.Lock()
-	returned := gb.returned
-	gb.recheckMux.Unlock()
-	if returned == nil {
-		return
-	}
-	if !gb.hasNode(returned) {
-		gb.recheckMux.Lock()
-		if gb.returned == returned {
-			gb.returned = nil
-		}
-		gb.recheckMux.Unlock()
-		return
-	}
-	if returned != p {
-		return
-	}
-	now := time.Now()
-	gb.recheckMux.Lock()
-	if gb.returned == p && now.Sub(gb.returnedAt) < recheckReturnGuard && !now.Before(gb.returnedAt) && !now.Before(gb.returnGuardUntil) {
+	defer gb.recheckMux.Unlock()
+	if now := time.Now(); gb.returned == p && now.Sub(gb.returnedAt) < recheckReturnGuard && !now.Before(gb.returnGuardUntil) {
 		gb.returnGuardUntil = now.Add(recheckReturnGuard)
 	}
-	gb.recheckMux.Unlock()
 }
 
 // cleanWindow reports whether the records p is ranked by, the last
@@ -244,44 +217,15 @@ func cleanWindow(p C.Proxy, url string) bool {
 	return true
 }
 
-// recheckEnded marks the series over unless a newer one has taken its place.
-func (gb *GroupBase) recheckEnded(series int32) {
-	gb.recheckMux.Lock()
-	if gb.rechecks.Load() == series {
-		gb.recheckOf = nil
-	}
-	gb.recheckMux.Unlock()
-	gb.endProbation(series)
-}
-
-// endProbation ends the probation the series put its node on, if it did.
-func (gb *GroupBase) endProbation(series int32) {
-	gb.recheckMux.Lock()
-	if gb.probationOf == series {
-		gb.probation = nil
-	}
-	gb.recheckMux.Unlock()
-}
-
-// onProbation is the node the group's series found alive and is making its
-// control probes of, nil if none: the group does not go to it for its speed.
-// A probation is the series' own: a newer series ends it.
+// onProbation is the node the group's series is making control probes of, nil
+// if none.
 func (gb *GroupBase) onProbation() C.Proxy {
 	gb.recheckMux.Lock()
 	defer gb.recheckMux.Unlock()
-	if gb.probation == nil || gb.probationOf != gb.rechecks.Load() {
+	if gb.series == nil || !gb.series.probation {
 		return nil
 	}
-	return gb.probation
-}
-
-// rechecking reports whether the series is still the group's latest and p
-// still one of its nodes: a provider update that dropped p ends it.
-func (gb *GroupBase) rechecking(p C.Proxy, series int32) bool {
-	if gb.rechecks.Load() != series {
-		return false
-	}
-	return gb.hasNode(p)
+	return gb.series.node
 }
 
 // hasNode reports whether p is one of the group's nodes.

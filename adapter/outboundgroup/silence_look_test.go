@@ -131,7 +131,7 @@ func TestANetworkBackWithinTheFirstLookMarksNothing(t *testing.T) {
 	if a.asks.Load() < 3 {
 		t.Fatal("the node was not asked again")
 	}
-	if gb.rechecks.Load() != 0 || provider.checks.Load() != 0 {
+	if rechecked(gb) || provider.checks.Load() != 0 {
 		t.Fatal("the group left its node, or was checked whole")
 	}
 }

@@ -94,7 +94,7 @@ func TestLateFailuresOfTheNodeLeftLeaveTheSeriesAlone(t *testing.T) {
 	var again atomic.Int32
 	d.again = func() { again.Add(1) }
 	pauses := []time.Duration{150 * time.Millisecond, 150 * time.Millisecond, 150 * time.Millisecond}
-	gb.recheck(a, d, pauses)
+	gb.recheck(a, d, pauses, recheckControlPauses)
 	for i := 0; i < 5; i++ {
 		gb.failedOf(a, time.Now(), d)
 		time.Sleep(10 * time.Millisecond)
@@ -116,7 +116,7 @@ func TestLateFailuresOfTheNodeLeftLeaveTheSeriesAlone(t *testing.T) {
 func TestAForeignProbeBetweenTurnsDoesNotEndTheSeries(t *testing.T) {
 	a := deadNode("A")
 	gb, _, d := probingGroup(a, askedNode("B", "192.0.2.2", true))
-	gb.recheck(a, d, []time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond})
+	gb.recheck(a, d, []time.Duration{200 * time.Millisecond, 200 * time.Millisecond, 200 * time.Millisecond}, recheckControlPauses)
 	time.Sleep(100 * time.Millisecond)
 	a.writeProbe()
 	time.Sleep(200 * time.Millisecond)
@@ -132,7 +132,7 @@ func TestAForeignProbeBetweenTurnsDoesNotEndTheSeries(t *testing.T) {
 func TestANodeDroppedFromTheGroupEndsTheSeries(t *testing.T) {
 	a, b := deadNode("A"), askedNode("B", "192.0.2.2", true)
 	gb, provider, d := probingGroup(a, b)
-	gb.recheck(a, d, []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 100 * time.Millisecond})
+	gb.recheck(a, d, []time.Duration{100 * time.Millisecond, 100 * time.Millisecond, 100 * time.Millisecond}, recheckControlPauses)
 	provider.replace(b)
 	time.Sleep(600 * time.Millisecond)
 	if got := a.asks.Load(); got != 0 {
