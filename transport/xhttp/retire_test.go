@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/aside"
 )
 
 // After Retire the next session gets a new connection even where the pool
@@ -12,11 +14,9 @@ import (
 // closes when that session ends.
 func TestRetireOpensANewConnectionAndSeesTheOldOneOut(t *testing.T) {
 	var created atomic.Int64
-	manager, err := NewReuseManager(&ReuseConfig{MaxConnections: "1"}, makeTestTransportFactory(&created))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manager.Retire(nil) {
+	client := newPooledClient(t, "1", "", &created)
+	manager := client.uploadManager
+	if client.Retire() {
 		t.Fatal("there was nothing to set aside yet")
 	}
 	first := manager.GetTransport().(*ReuseTransport)
@@ -26,7 +26,7 @@ func TestRetireOpensANewConnectionAndSeesTheOldOneOut(t *testing.T) {
 		again.Close()
 	}
 
-	if !manager.Retire(nil) {
+	if !client.Retire() {
 		t.Fatal("the connection in use was not set aside")
 	}
 	second := manager.GetTransport().(*ReuseTransport)
@@ -55,20 +55,17 @@ func TestRetireOpensANewConnectionAndSeesTheOldOneOut(t *testing.T) {
 // still carry.
 func TestRetiredConnectionsCloseWithTheClient(t *testing.T) {
 	var created atomic.Int64
-	manager, err := NewReuseManager(&ReuseConfig{MaxConnections: "1"}, makeTestTransportFactory(&created))
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newPooledClient(t, "1", "", &created)
+	manager := client.uploadManager
 	first := manager.GetTransport().(*ReuseTransport)
-	closed := make(chan struct{})
-	if !manager.Retire(closed) {
+	if !client.Retire() {
 		t.Fatal("the connection in use was not set aside")
 	}
 	time.Sleep(50 * time.Millisecond)
 	if first.entry.isClosed() {
 		t.Fatal("the connection set aside was closed under its session")
 	}
-	close(closed)
+	client.cancel()
 	deadline := time.Now().Add(2 * time.Second)
 	for !first.entry.isClosed() {
 		if time.Now().After(deadline) {
@@ -82,29 +79,25 @@ func TestRetiredConnectionsCloseWithTheClient(t *testing.T) {
 // more aside and the next session goes over the current connection; once one
 // of them closes, Retire works again.
 func TestRetireKeepsAtMostTwoConnectionsSetAside(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 20 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 20 * time.Millisecond
 
 	var created atomic.Int64
-	manager, err := NewReuseManager(&ReuseConfig{MaxConnections: "1"}, makeTestTransportFactory(&created))
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := make(chan struct{})
-	defer close(closed)
+	client := newPooledClient(t, "1", "", &created)
+	manager := client.uploadManager
 
 	first := manager.GetTransport().(*ReuseTransport)
-	if !manager.Retire(closed) {
+	if !client.Retire() {
 		t.Fatal("the first connection was not set aside")
 	}
 	second := manager.GetTransport().(*ReuseTransport)
 	defer second.Close()
-	if !manager.Retire(closed) {
+	if !client.Retire() {
 		t.Fatal("the second connection was not set aside")
 	}
 	third := manager.GetTransport().(*ReuseTransport)
 	defer third.Close()
-	if manager.Retire(closed) {
+	if client.Retire() {
 		t.Fatal("a third connection was set aside while two still carry sessions")
 	}
 	fourth := manager.GetTransport().(*ReuseTransport)
@@ -115,7 +108,7 @@ func TestRetireKeepsAtMostTwoConnectionsSetAside(t *testing.T) {
 
 	first.Close()
 	deadline := time.Now().Add(4 * time.Second)
-	for !manager.Retire(closed) {
+	for !client.Retire() {
 		if time.Now().After(deadline) {
 			t.Fatal("Retire did not work again after a connection set aside closed")
 		}
@@ -145,14 +138,10 @@ func TestRetireOfAClientWithoutAPool(t *testing.T) {
 // the connection that came after them is not set aside.
 func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 	var created atomic.Int64
-	manager, err := NewReuseManager(&ReuseConfig{MaxConnections: "3"}, makeTestTransportFactory(&created))
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := make(chan struct{})
-	defer close(closed)
+	client := newPooledClient(t, "3", "", &created)
+	manager := client.uploadManager
 	var held []*ReuseTransport
-	for i := 0; i < retireLimit+1; i++ {
+	for i := 0; i < aside.Limit+1; i++ {
 		held = append(held, manager.GetTransport().(*ReuseTransport))
 	}
 	defer func() {
@@ -160,10 +149,10 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 			rt.Close()
 		}
 	}()
-	if created.Load() != retireLimit+1 {
-		t.Fatalf("the pool holds %d connections, want %d", created.Load(), retireLimit+1)
+	if created.Load() != aside.Limit+1 {
+		t.Fatalf("the pool holds %d connections, want %d", created.Load(), aside.Limit+1)
 	}
-	if !manager.Retire(closed) {
+	if !client.Retire() {
 		t.Fatal("the pool was not set aside though nothing was set aside before")
 	}
 	if n := currentConns(manager); n != 0 {
@@ -172,10 +161,10 @@ func TestRetireOfAPoolLargerThanTheLimitSetsItAsideOnce(t *testing.T) {
 
 	next := manager.GetTransport().(*ReuseTransport)
 	held = append(held, next)
-	if created.Load() != retireLimit+2 {
+	if created.Load() != aside.Limit+2 {
 		t.Fatal("the session after Retire got a connection set aside")
 	}
-	if manager.Retire(closed) {
+	if client.Retire() {
 		t.Fatal("more was set aside while the pool set aside still carries sessions")
 	}
 	if n := currentConns(manager); n != 1 {
@@ -196,9 +185,11 @@ func newPooledClient(t *testing.T, up, down string, created *atomic.Int64) *Clie
 	if err != nil {
 		t.Fatal(err)
 	}
-	download, err := NewReuseManager(&ReuseConfig{MaxConnections: down}, makeTestTransportFactory(created))
-	if err != nil {
-		t.Fatal(err)
+	var download *ReuseManager
+	if down != "" {
+		if download, err = NewReuseManager(&ReuseConfig{MaxConnections: down}, makeTestTransportFactory(created)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -217,8 +208,8 @@ func currentConns(m *ReuseManager) int {
 // download connection would each fit, but together they go past the limit:
 // neither pool gives up its connection.
 func TestRetireCountsUploadAndDownloadConnectionsTogether(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 20 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 20 * time.Millisecond
 
 	var created atomic.Int64
 	client := newPooledClient(t, "1", "2", &created)
@@ -237,9 +228,7 @@ func TestRetireCountsUploadAndDownloadConnectionsTogether(t *testing.T) {
 	down2.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		retiredMu.Lock()
-		n := len(retired[client])
-		retiredMu.Unlock()
+		n := setAside(client)
 		if n == 1 {
 			break
 		}
@@ -306,22 +295,18 @@ func TestRetireOfTwoConnectionsLeavesNoRoomForMore(t *testing.T) {
 // of them carry sessions: the idle ones close at once, the busy one stays open
 // until its session ends.
 func TestRetireOfAPoolWhereOnlyOneConnectionCarriesASessionSetsItAllAside(t *testing.T) {
-	defer func(step time.Duration) { retireStep = step }(retireStep)
-	retireStep = 20 * time.Millisecond
+	defer func(step time.Duration) { aside.Step = step }(aside.Step)
+	aside.Step = 20 * time.Millisecond
 
 	var created atomic.Int64
-	manager, err := NewReuseManager(&ReuseConfig{MaxConnections: "3"}, makeTestTransportFactory(&created))
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := make(chan struct{})
-	defer close(closed)
+	client := newPooledClient(t, "3", "", &created)
+	manager := client.uploadManager
 	var held []*ReuseTransport
-	for i := 0; i < retireLimit+1; i++ {
+	for i := 0; i < aside.Limit+1; i++ {
 		held = append(held, manager.GetTransport().(*ReuseTransport))
 	}
-	if created.Load() != retireLimit+1 {
-		t.Fatalf("the pool holds %d connections, want %d", created.Load(), retireLimit+1)
+	if created.Load() != aside.Limit+1 {
+		t.Fatalf("the pool holds %d connections, want %d", created.Load(), aside.Limit+1)
 	}
 	busy := held[0]
 	defer busy.Close()
@@ -332,7 +317,7 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesASessionSetsItAllAside(t *tes
 		}
 	}
 
-	if !manager.Retire(closed) {
+	if !client.Retire() {
 		t.Fatal("the pool was not set aside though only one connection carries a session")
 	}
 	if n := currentConns(manager); n != 0 {
@@ -345,7 +330,7 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesASessionSetsItAllAside(t *tes
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(5 * retireStep)
+	time.Sleep(5 * aside.Step)
 	if busy.entry.isClosed() {
 		t.Fatal("the connection set aside was closed under its session")
 	}
@@ -359,11 +344,9 @@ func TestRetireOfAPoolWhereOnlyOneConnectionCarriesASessionSetsItAllAside(t *tes
 	}
 }
 
-// setAside reports how many connections count as set aside under key.
-func setAside(key any) int {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
-	return len(retired[key])
+// setAside reports how many connections count as set aside for the client.
+func setAside(c *Client) int {
+	return c.aside.Len(true) + c.aside.Len(false)
 }
 
 // CloseRetired closes the connections set aside, whatever sessions they still

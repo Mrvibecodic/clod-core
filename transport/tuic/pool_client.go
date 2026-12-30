@@ -8,6 +8,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/aside"
 	C "github.com/metacubex/mihomo/constant"
 
 	list "github.com/bahlo/generic-list-go"
@@ -22,6 +23,7 @@ type PoolClient struct {
 	tcpClientsMutex sync.Mutex
 	udpClients      list.List[Client]
 	udpClientsMutex sync.Mutex
+	aside           aside.Set[Client]
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {

@@ -19,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/aside"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
@@ -448,6 +449,7 @@ type Client struct {
 	maxStreams     int
 	transports     []*Transport
 	maker          func() *Transport
+	aside          aside.Set[*Transport]
 }
 
 func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams int) *Client {

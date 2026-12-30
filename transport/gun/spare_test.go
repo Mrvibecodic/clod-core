@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/aside"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -20,9 +21,9 @@ type spareStand struct {
 
 func newSpareStand(t *testing.T) *spareStand {
 	t.Helper()
-	step, grace := retireStep, asideGrace
-	retireStep, asideGrace = 20*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { retireStep, asideGrace = step, grace })
+	step, grace := aside.Step, aside.Grace
+	aside.Step, aside.Grace = 20*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { aside.Step, aside.Grace = step, grace })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -104,12 +105,12 @@ func TestSpareTakesThePlaceAndTheOldStreamGoesOn(t *testing.T) {
 	if n := s.conns.len(); n != 2 {
 		t.Fatalf("a stream after Take opened connection %d", n)
 	}
-	time.Sleep(5 * retireStep)
+	time.Sleep(5 * aside.Step)
 	if s.conns.at(0).closed.Load() {
 		t.Fatal("the old connection was closed under its stream")
 	}
 	_ = first.Close()
-	time.Sleep(asideGrace / 2)
+	time.Sleep(aside.Grace / 2)
 	if s.conns.at(0).closed.Load() {
 		t.Fatal("the old connection did not wait for what its last stream has yet to send")
 	}
@@ -149,7 +150,7 @@ func TestSpareIsNotTakenAfterTheClientCloses(t *testing.T) {
 
 func TestNoSpareWhileTwoReplacedCarryStreams(t *testing.T) {
 	s, ctx := newSpareStand(t), context.Background()
-	for i := 0; i < retireLimit; i++ {
+	for i := 0; i < aside.Limit; i++ {
 		defer s.open(t, ctx).Close()
 		if !s.spare(t).Take() {
 			t.Fatal("not taken")
@@ -195,7 +196,7 @@ func TestPinOfAnotherClientIsNotMine(t *testing.T) {
 func TestMovesAreNeverRefusedNorHoldRetireBack(t *testing.T) {
 	s, ctx := newSpareStand(t), context.Background()
 	s.client.Move()
-	if len(retired[s.client]) != 0 {
+	if setAside(s.client) != 0 {
 		t.Fatal("a client without connections is counted")
 	}
 	var streams []net.Conn

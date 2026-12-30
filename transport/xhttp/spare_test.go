@@ -5,13 +5,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/aside"
 )
 
 func newSpareClient(t *testing.T, reuse *ReuseConfig) *Client {
 	t.Helper()
-	step, grace := retireStep, asideGrace
-	retireStep, asideGrace = 20*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { retireStep, asideGrace = step, grace })
+	step, grace := aside.Step, aside.Grace
+	aside.Step, aside.Grace = 20*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { aside.Step, aside.Grace = step, grace })
 	var created atomic.Int64
 	client, err := NewClient(&Config{Mode: "stream-one", ReuseConfig: reuse}, makeTestTransportFactory(&created), nil, true)
 	if err != nil {
@@ -70,12 +72,12 @@ func TestSpareTakesThePlaceAndTheOldSessionGoesOn(t *testing.T) {
 	if transportID(next) != transportID(over) {
 		t.Fatal("the next session did not go over the taken connection")
 	}
-	time.Sleep(5 * retireStep)
+	time.Sleep(5 * aside.Step)
 	if first.entry.isClosed() {
 		t.Fatal("the old connection was closed under its session")
 	}
 	first.Close()
-	time.Sleep(asideGrace / 2)
+	time.Sleep(aside.Grace / 2)
 	if first.entry.isClosed() {
 		t.Fatal("the old connection did not wait for what its last session has yet to send")
 	}
@@ -117,7 +119,7 @@ func TestSpareIsNotTakenAfterTheClientCloses(t *testing.T) {
 
 func TestReplacedConnectionsDoNotHoldRetireBack(t *testing.T) {
 	client, ctx := newSpareClient(t, &ReuseConfig{MaxConnections: "1"}), context.Background()
-	for i := 0; i < retireLimit; i++ {
+	for i := 0; i < aside.Limit; i++ {
 		defer session(t, client, ctx).Close()
 		if spare := client.SpareConn(); spare == nil || !spare.Take() {
 			t.Fatal("not taken")
