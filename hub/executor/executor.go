@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -317,7 +318,14 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
+	_, old := tunnel.UpdateProxies(proxies, providers)
+	// Open connections keep the groups of the old config, and those its
+	// providers: left to the garbage collector, they go on with their checks.
+	for name, provider := range old {
+		if closer, ok := provider.(io.Closer); ok && providers[name] != provider {
+			_ = closer.Close()
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
