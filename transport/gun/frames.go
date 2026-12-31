@@ -176,9 +176,9 @@ func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 // на 1/16 окна, но не реже чем на 256 КБ. Остальные кадры проходят без изменений.
 //
 // С onSilent соединение проверяется, как в Chrome: PING уходит только вместе с
-// запросом после quietBeforePing тишины. Нет ответа или запись зависла —
-// onSilent уводит новые запросы, а начатые ждут, пока тишина не продлится
-// quietBeforeClose.
+// запросом после quietBeforePing тишины, а с отпечатком Firefox — по таймеру.
+// Нет ответа или запись зависла — onSilent уводит новые запросы, а начатые ждут,
+// пока тишина не продлится quietBeforeClose.
 func NewWindowConn(conn net.Conn, window int, browser string, onSilent func()) net.Conn {
 	steps := stepsOf(browser)
 	if window != 0 {
@@ -195,8 +195,12 @@ func NewWindowConn(conn net.Conn, window int, browser string, onSilent func()) n
 		steps:    steps,
 		held:     make(map[uint32]heldWindow),
 		onSilent: onSilent,
+		timer:    onSilent != nil && browser == tlsC.Firefox,
 	}
 	c.lastRead.Store(time.Now().UnixNano())
+	if c.timer {
+		time.AfterFunc(firefoxPing, c.pingOnTime)
+	}
 	return c
 }
 

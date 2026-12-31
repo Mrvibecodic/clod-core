@@ -539,6 +539,41 @@ func TestFirefoxWaitsForASlowAnswer(t *testing.T) {
 	})
 }
 
+func TestFirefoxPingsOfXHTTP(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			var onSilent func()
+			if checked {
+				onSilent = func() {}
+			}
+			raw, conn, f := opened(t, 0, tlsC.Firefox, onSilent)
+			defer conn.Close()
+			sent := func() []http2.FrameType {
+				synctest.Wait()
+				mu := &conn.(*frameConn).mu
+				mu.Lock()
+				defer mu.Unlock()
+				return raw.take()
+			}
+			time.Sleep(20 * time.Second)
+			headers(f, 1, true)
+			if got := sent(); !slices.Equal(got, []http2.FrameType{http2.FrameHeaders}) {
+				t.Fatalf("request after silence: %v", got)
+			}
+			time.Sleep(firefoxPatience + time.Second)
+			if got := sent(); slices.Contains(got, http2.FramePing) != checked {
+				t.Fatalf("no answer to the request, checked %v: %v", checked, got)
+			}
+			go func() { raw.read <- struct{}{} }()
+			conn.Read(make([]byte, 1))
+			time.Sleep(firefoxPing + 5*time.Second)
+			if got := sent(); slices.Contains(got, http2.FramePing) != checked {
+				t.Fatalf("a minute of silence, checked %v: %v", checked, got)
+			}
+		})
+	}
+}
+
 // Ответ на первый запрос не отменяет проверку второго.
 func TestFirefoxChecksTheLastRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
