@@ -33,6 +33,7 @@ type Config struct {
 	Path                 string
 	Mode                 string
 	Headers              map[string]string
+	Browser              string // client only
 	NoGRPCHeader         bool
 	XPaddingBytes        string
 	XPaddingObfsMode     bool

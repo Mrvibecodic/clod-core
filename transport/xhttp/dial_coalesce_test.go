@@ -84,13 +84,13 @@ func TestCoalesceDialsReuseManager(t *testing.T) {
 }
 
 func TestCoalesceDialsPassThrough(t *testing.T) {
-	if CoalesceDials(nil) != nil {
+	if CoalesceDials(nil, "") != nil {
 		t.Fatal("nil maker must stay nil")
 	}
 	dialRaw := func(context.Context) (net.Conn, error) { return nil, errors.New("unused") }
 	wrapTLS := func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }
 	for _, alpn := range [][]string{{"http/1.1"}, {"h3"}} {
-		rt := CoalesceDials(func() http.RoundTripper { return NewTransport(dialRaw, wrapTLS, nil, alpn, 0, 0, "", nil) })()
+		rt := CoalesceDials(func() http.RoundTripper { return NewTransport(dialRaw, wrapTLS, nil, alpn, 0, 0, "", nil) }, "")()
 		if _, ok := rt.(*h2Transport); ok {
 			t.Fatalf("alpn %v transport was wrapped", alpn)
 		}

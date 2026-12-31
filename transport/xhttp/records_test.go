@@ -11,6 +11,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/http2"
@@ -31,7 +32,7 @@ func (c *sentFrames) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-func recordTestClient(t *testing.T, mode string, handler func(net.Conn)) (*Client, func() []http2.Frame) {
+func recordTestClient(t *testing.T, mode, browser string, handler func(net.Conn)) (*Client, func() []http2.Frame) {
 	t.Helper()
 	server, err := NewServerHandler(ServerOption{Config: Config{Path: "/xhttp", Mode: mode}, ConnHandler: handler})
 	if err != nil {
@@ -52,9 +53,9 @@ func recordTestClient(t *testing.T, mode string, handler func(net.Conn)) (*Clien
 			}
 			sent.Conn = tlsConn
 			return sent, nil
-		}, nil, []string{"h2"}, 0, 0, "", nil)
+		}, nil, []string{"h2"}, 0, 0, browser, nil)
 	}
-	client, err := NewClient(&Config{Host: "example.com", Path: "/xhttp", Mode: mode, ReuseConfig: &ReuseConfig{MaxConnections: "1"}}, makeTransport, nil, false)
+	client, err := NewClient(&Config{Host: "example.com", Path: "/xhttp", Mode: mode, Browser: browser, ReuseConfig: &ReuseConfig{MaxConnections: "1"}}, makeTransport, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,13 +80,23 @@ func recordTestClient(t *testing.T, mode string, handler func(net.Conn)) (*Clien
 }
 
 func TestUploadFitsRecords(t *testing.T) {
-	const size = 200 * maxFrameData
+	const size = 200 * 16384
 	payload := make([]byte, size)
 	_, _ = rand.Read(payload)
-	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, test := range []struct {
+		mode, browser string
+		most          uint32
+	}{
+		{"stream-one", tlsC.Chrome, tlsC.MaxRecord - 9},
+		{"stream-up", tlsC.Chrome, tlsC.MaxRecord - 9},
+		{"packet-up", tlsC.Chrome, tlsC.MaxRecord - 9},
+		{"stream-one", tlsC.Firefox, 16000},
+		{"stream-up", tlsC.Firefox, 16000},
+		{"packet-up", tlsC.Firefox, 16000},
+	} {
+		t.Run(test.mode+" "+test.browser, func(t *testing.T) {
 			received := make(chan []byte, 1)
-			client, frames := recordTestClient(t, mode, func(conn net.Conn) {
+			client, frames := recordTestClient(t, test.mode, test.browser, func(conn net.Conn) {
 				defer conn.Close()
 				got := make([]byte, size)
 				n, _ := io.ReadFull(conn, got)
@@ -120,9 +131,9 @@ func TestUploadFitsRecords(t *testing.T) {
 				data, ok := frame.(*http2.DataFrame)
 				switch {
 				case !ok || data.Length == 0:
-				case data.Length > maxFrameData:
+				case data.Length > test.most:
 					t.Fatalf("got a frame of %d", data.Length)
-				case data.Length == maxFrameData:
+				case data.Length == test.most:
 					full++
 				default:
 					short++
@@ -138,7 +149,7 @@ func TestUploadFitsRecords(t *testing.T) {
 
 func TestDownloadHoldsWindowUpdates(t *testing.T) {
 	const size = 16 << 20
-	client, frames := recordTestClient(t, "stream-one", func(conn net.Conn) {
+	client, frames := recordTestClient(t, "stream-one", tlsC.Chrome, func(conn net.Conn) {
 		defer conn.Close()
 		_, _ = conn.Write(make([]byte, size))
 	})
@@ -174,7 +185,7 @@ func TestHTTP1PostGoesInOneWrite(t *testing.T) {
 			conn, err := new(net.Dialer).DialContext(ctx, "tcp", server.Listener.Addr().String())
 			return writeConn{conn, writes}, err
 		}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"http/1.1"}, 0, 0, "", nil)
-	})()
+	}, "")()
 	req, _ := http.NewRequest("POST", "https://example.com/xhttp", nil)
 	body := bytes.Repeat([]byte{7}, 500)
 	if err := (&Config{Host: "example.com", Path: "/xhttp", Mode: "packet-up"}).FillPacketRequest(req, "session", "0", body); err != nil {

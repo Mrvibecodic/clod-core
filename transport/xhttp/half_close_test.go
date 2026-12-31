@@ -9,6 +9,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 )
 
 // halfCloseReply отправляет через Relay размер байт, заканчивает отправку и возвращает ответ.
@@ -53,7 +54,7 @@ func replyAfterEOF(conn io.ReadWriter) {
 func TestReplyAfterTheUploadEnds(t *testing.T) {
 	for _, mode := range []string{"stream-one", "stream-up"} {
 		t.Run(mode, func(t *testing.T) {
-			client, _ := recordTestClient(t, mode, func(conn net.Conn) {
+			client, _ := recordTestClient(t, mode, tlsC.Chrome, func(conn net.Conn) {
 				defer conn.Close()
 				replyAfterEOF(conn)
 			})
@@ -71,7 +72,7 @@ func TestReplyAfterTheUploadEnds(t *testing.T) {
 // В packet-up серверу нечем сообщить о конце отправки: соединение закрывается
 // сразу, а не ждёт ответа, которого не будет.
 func TestPacketUpClosesWhenTheUploadEnds(t *testing.T) {
-	client, _ := recordTestClient(t, "packet-up", func(conn net.Conn) {
+	client, _ := recordTestClient(t, "packet-up", tlsC.Chrome, func(conn net.Conn) {
 		defer conn.Close()
 		replyAfterEOF(conn)
 	})

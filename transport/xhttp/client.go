@@ -281,7 +281,7 @@ type Client struct {
 }
 
 func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport TransportMaker, hasReality bool) (*Client, error) {
-	makeTransport, makeDownloadTransport = CoalesceDials(makeTransport), CoalesceDials(makeDownloadTransport)
+	makeTransport, makeDownloadTransport = CoalesceDials(makeTransport, cfg.Browser), CoalesceDials(makeDownloadTransport, cfg.Browser)
 	mode := cfg.EffectiveMode(hasReality)
 	switch mode {
 	case "stream-one", "stream-up", "packet-up":
@@ -411,7 +411,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw, mtu: maxFrameData, halfClose: true}
+	conn := &Conn{writer: pw, mtu: gun.MaxData(c.cfg.Browser), halfClose: true}
 
 	// Use gotConn to detect when TCP connection is established, so we can
 	// return the conn immediately without waiting for the HTTP response.
@@ -514,7 +514,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	}
 	pr, pw := io.Pipe()
 
-	conn := &Conn{writer: pw, mtu: maxFrameData, halfClose: true}
+	conn := &Conn{writer: pw, mtu: gun.MaxData(c.cfg.Browser), halfClose: true}
 
 	sessionID := c.generateSessionID()
 
