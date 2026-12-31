@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,9 +23,11 @@ import (
 	"github.com/metacubex/mihomo/component/aside"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/transport/h2dial"
 	"github.com/metacubex/mihomo/transport/vmess"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptrace"
 )
 
 const (
@@ -276,13 +279,12 @@ func (g *Conn) SetDeadline(t time.Time) error {
 }
 
 type Transport struct {
-	transport *http.Transport
+	transport *h2dial.Transport
 	cfg       *Config
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	count     atomic.Int64
-	stage     *C.ConnStage
 
 	onSilent func()
 }
@@ -300,36 +302,33 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	if tlsConfig != nil {
 		browser = tlsC.BrowserOf(tlsConfig.ClientFingerprint)
 	}
-	stage := C.NewConnStage()
-	wrap := &Transport{cfg: gunCfg, stage: stage}
+	wrap := &Transport{cfg: gunCfg}
 	pingInterval := time.Duration(gunCfg.PingInterval) * time.Second
 	if pingInterval < 0 {
 		pingInterval = 0
 	}
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
-		defer cancel()
-		stage.Dial()
-		pconn, err := dialFn(ctx, network, addr)
+		dialTCP := func(ctx context.Context) (net.Conn, error) {
+			conn, err := dialFn(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return h2dial.TCPUp(ctx, conn), nil
+		}
+		pconn, err := dialTCP(ctx)
 		if err != nil {
 			return nil, err
 		}
-		stage.Up()
 
 		if tlsConfig == nil {
-			stage.Ready()
 			return pconn, nil
 		}
 
-		redialCtx := tlsC.WithRedial(ctx, "", func(ctx context.Context) (net.Conn, error) {
-			return dialFn(ctx, network, addr)
-		})
-		conn, err := vmess.StreamTLSConn(redialCtx, pconn, tlsConfig)
+		conn, err := vmess.StreamTLSConn(tlsC.WithRedial(ctx, "", dialTCP), pconn, tlsConfig)
 		if err != nil {
 			_ = pconn.Close()
 			return nil, err
 		}
-		stage.Ready()
 
 		if tlsConfig.ShadowTLS == nil && tlsConfig.Restls == nil && tlsConfig.Reality == nil && tlsConfig.TLSMirror == nil { // shadowtls, restls, reality and tlsmirror don't return the negotiated ALPN
 			state := tlsC.GetTLSConnectionState(conn)
@@ -352,7 +351,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
-	wrap.transport = &http.Transport{
+	wrap.transport = h2dial.Coalesce(&http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			wrapped, err := dialFunc(ctx, network, addr)
 			if err != nil {
@@ -368,7 +367,8 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 
 			MaxReceiveBufferPerStream: DefaultWindow(browser),
 		},
-	}
+	})
+	wrap.transport.Patient = true
 
 	wrap.ctx, wrap.cancel = context.WithCancel(context.Background())
 	return wrap
@@ -379,6 +379,25 @@ func ServiceNameToPath(serviceName string) string {
 		return serviceName
 	}
 	return "/" + serviceName + "/Tun"
+}
+
+// withConnTimeout gives up a request that has no connection in time: a dial
+// that hangs is followed by another one for as long as somebody waits.
+func withConnTimeout(ctx context.Context, cancel context.CancelCauseFunc) context.Context {
+	var timer *time.Timer
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) {
+			if timer == nil {
+				timer = time.AfterFunc(C.DefaultTLSTimeout, func() { cancel(os.ErrDeadlineExceeded) })
+			}
+		},
+		GotConn: func(httptrace.GotConnInfo) {
+			if timer != nil {
+				timer.Stop()
+				timer = nil
+			}
+		},
+	})
 }
 
 func (t *Transport) Dial() (net.Conn, error) {
@@ -413,8 +432,9 @@ func (t *Transport) Dial() (net.Conn, error) {
 	// Each stream gets its own context: closing the stream has to cancel its
 	// request, or a stream the server accepted but never answered waits for
 	// the whole transport to close.
-	ctx, cancel := context.WithCancel(t.ctx)
-	request = request.WithContext(ctx)
+	ctx, cancelCause := context.WithCancelCause(t.ctx)
+	cancel := func() { cancelCause(nil) }
+	request = request.WithContext(withConnTimeout(ctx, cancelCause))
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -423,6 +443,9 @@ func (t *Transport) Dial() (net.Conn, error) {
 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
 			response, err := t.transport.RoundTrip(request)
 			if err != nil {
+				if errors.Is(context.Cause(ctx), os.ErrDeadlineExceeded) {
+					err = fmt.Errorf("no connection in %s: %w", C.DefaultTLSTimeout, os.ErrDeadlineExceeded)
+				}
 				cancel()
 				return nil, err
 			}
@@ -486,7 +509,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	if transport == nil {
 		transport = c.getTransport()
 	}
-	C.NoteConn(ctx, transport.stage)
+	C.NoteConn(ctx, transport.transport.Stage())
 	return transport.Dial()
 }
 

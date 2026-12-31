@@ -18,7 +18,7 @@ import (
 	"github.com/metacubex/http/httptrace"
 )
 
-// Склейка dial'ов HTTP/2-транспорта.
+// Склейка dial'ов HTTP/2-транспорта XHTTP и gRPC.
 //
 // С переходом клиента на net/http.Transport (MetaCubeX/mihomo bb2f57b0) каждый
 // запрос, не нашедший готового соединения, начинает свой dial: для HTTP/1 так
@@ -96,8 +96,8 @@ var coalescedAttemptTimeout = 2 * time.Second
 // срок длиннее coalescedAttemptTimeout.
 var coalescedTCPTimeout = 3 * time.Second
 
-// coalescedDialTimeout — предел попытки целиком, тот же, что у сессии: дольше
-// её ждать некому.
+// coalescedDialTimeout — предел попытки целиком, тот же, что у сессии XHTTP и
+// потока gRPC: дольше её ждать некому.
 var coalescedDialTimeout = 5 * time.Second
 
 // coalescedBackupAfter — когда начинать запасной dial, если TCP ведущего ещё
@@ -130,6 +130,7 @@ type dialAttempt struct {
 	wroteOnce sync.Once
 	resolving atomic.Int32 // dial'ы попытки, которые сейчас ищут адрес сервера
 	stage     *C.ConnStage
+	patient   bool
 }
 
 // lookup — для dialer.WithResolving: dial попытки ищет адрес сервера.
@@ -152,8 +153,8 @@ func (a *dialAttempt) markUp() {
 
 // TCPUp отмечает, что TCP dial'а с контекстом ctx установлен и дальше
 // идёт рукопожатие, и возвращает соединение, которое считает присланные
-// сервером байты. Его зовёт DialTLSContext h2-транспорта (NewTransport) между
-// dialRaw и wrapTLS: с этого момента запасной dial не начинается, а попытку не
+// сервером байты. Его зовёт DialTLSContext h2-транспорта между TCP и
+// рукопожатием: с этого момента запасной dial не начинается, а попытку не
 // обрывают, пока сервер что-то присылает. Вне склейки соединение не меняется.
 func TCPUp(ctx context.Context, conn net.Conn) net.Conn {
 	a, ok := ctx.Value(dialAttemptKey{}).(*dialAttempt)
@@ -266,6 +267,11 @@ type Transport struct {
 
 	slot  spareSlot
 	stage *C.ConnStage
+
+	// Patient — попытку, на которую сервер не отвечает, не обрывают: через
+	// coalescedAttemptTimeout рядом начинается запасной dial. Так дозвонится и
+	// медленный узел, и залп, у которого повисло первое рукопожатие.
+	Patient bool
 }
 
 // CloseIdleConnections закрывает и соединения, которые простаивают вне пула
@@ -420,9 +426,12 @@ func (c *Transport) lead(ctx context.Context, l *leaderDial, rt *dialRoundTrip, 
 	}()
 	a := newDialAttempt(&c.slot)
 	a.stage = c.stage
+	a.patient = c.Patient
 	a.stage.Dial()
 	watched := make(chan struct{})
-	go watchAttempt(l.guard, a, coalescedTCPTimeout, coalescedAttemptTimeout, watched)
+	if !c.Patient {
+		go watchAttempt(l.guard, a, coalescedTCPTimeout, coalescedAttemptTimeout, watched)
+	}
 	conn, err := l.guard.run(ctx, coalescedDialTimeout, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return dialWithBackup(context.WithValue(ctx, dialAttemptKey{}, a), a, dial, network, addr)
 	}, network, addr)
@@ -602,12 +611,14 @@ func idleSpare(ctx context.Context, a *dialAttempt, results <-chan dialResult, c
 
 // dialWithBackup дозванивается, а если за coalescedBackupAfter TCP не
 // установлен, а адрес уже найден (пока dial ищет адрес, срок отсчитывается
-// заново), начинает один запасной dial. Побеждает первый удачный; другой
+// заново), начинает один запасной dial; у Patient — и если сервер молчит после
+// установленного TCP. Побеждает первый удачный; другой
 // идёт до конца, но не дольше срока попытки, и его соединение простаивает
 // (idleSpare). Контекст победителя не отменяется: обёртки соединения могут
 // привязывать к нему время жизни.
 func dialWithBackup(ctx context.Context, a *dialAttempt, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
-	until, idle, backupAfter := a.start.Add(coalescedDialTimeout), coalescedSpareIdle, coalescedBackupAfter
+	until, idle, backupAfter, silence := a.start.Add(coalescedDialTimeout), coalescedSpareIdle, coalescedBackupAfter, coalescedAttemptTimeout
+	seen := int64(-1)
 	ctx = dialer.WithResolving(ctx, a.lookup)
 	results := make(chan dialResult, 2)
 	var cancels [2]context.CancelFunc
@@ -630,7 +641,16 @@ func dialWithBackup(ctx context.Context, a *dialAttempt, dial func(context.Conte
 		case <-backupC:
 			select {
 			case <-a.tcpUp:
+				if n := a.read.Load(); a.patient && n != seen {
+					seen = n
+					backup.Reset(silence)
+					continue
+				}
 				backupC = nil
+				if a.patient {
+					running++
+					start(1)
+				}
 			case <-ctx.Done():
 				backupC = nil
 			default:
