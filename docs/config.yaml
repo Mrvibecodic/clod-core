@@ -1084,7 +1084,7 @@ proxies: # socks5
       #   c-max-reuse-times: "0"
       #   h-max-request-times: "600-900"
       #   h-max-reusable-secs: "1800-3000"
-      #   h-keep-alive-period: 0
+      #   h-keep-alive-period: 0 # seconds; 0 behaves like the browser of client-fingerprint (HTTP/2), negative disables PING
       # download-settings:
       #   ## xhttp part
       #   max-receive-buffer-per-stream: 8388608 # 8 MiB; omitted inherits above, explicit 0 restores the default.

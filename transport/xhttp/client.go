@@ -34,8 +34,10 @@ const ConnIdleTimeout = 300 * time.Second
 // QuicgoH3KeepAlivePeriod consistent with quic-go
 const QuicgoH3KeepAlivePeriod = 10 * time.Second
 
-// ChromeH2KeepAlivePeriod consistent with chrome
-const ChromeH2KeepAlivePeriod = 45 * time.Second
+const (
+	FirefoxH2KeepAlivePeriod = 58 * time.Second
+	SafariH2KeepAlivePeriod  = 45 * time.Second
+)
 
 type DialRawFunc func(ctx context.Context) (net.Conn, error)
 type WrapTLSFunc func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error)
@@ -160,7 +162,23 @@ func (c *PacketUpWriter) Close() error {
 	return nil
 }
 
-func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int, browser string) http.RoundTripper {
+// pingPolicy: Firefox и Safari шлют PING по таймеру, Chrome — только вместе с
+// запросом. Заданный период — всегда таймер, отрицательный — без проверки.
+func pingPolicy(period time.Duration, browser string) (timer time.Duration, onRequest bool) {
+	switch {
+	case period < 0:
+		return 0, false
+	case period > 0:
+		return period, false
+	case browser == tlsC.Firefox:
+		return FirefoxH2KeepAlivePeriod, false
+	case browser == tlsC.Safari:
+		return SafariH2KeepAlivePeriod, false
+	}
+	return 0, true
+}
+
+func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int, browser string, onSilent func()) http.RoundTripper {
 	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
 		if keepAlivePeriod == 0 {
 			keepAlivePeriod = QuicgoH3KeepAlivePeriod
@@ -202,11 +220,9 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			ForceAttemptHTTP2: false, // only http/1.1
 		}
 	}
-	if keepAlivePeriod == 0 {
-		keepAlivePeriod = ChromeH2KeepAlivePeriod
-	}
-	if keepAlivePeriod < 0 {
-		keepAlivePeriod = 0
+	keepAlivePeriod, onRequest := pingPolicy(keepAlivePeriod, browser)
+	if !onRequest {
+		onSilent = nil
 	}
 	h2ReceiveWindow := h2MaxReceiveBufferPerStream
 	if h2ReceiveWindow == 0 {
@@ -237,7 +253,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				_ = raw.Close()
 				return nil, err
 			}
-			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream, browser), nil
+			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream, browser, onSilent), nil
 		},
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,

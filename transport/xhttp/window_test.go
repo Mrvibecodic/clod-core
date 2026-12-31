@@ -30,7 +30,7 @@ func TestH2ReceiveWindowSettings(t *testing.T) {
 			server.SetDeadline(time.Now().Add(5 * time.Second))
 			rt := NewTransport(func(context.Context) (net.Conn, error) { return client, nil },
 				func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil },
-				nil, []string{"h2"}, -1, tc.configured, "").(*http.Transport)
+				nil, []string{"h2"}, -1, tc.configured, "", nil).(*http.Transport)
 			defer rt.CloseIdleConnections()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -70,5 +70,26 @@ func TestH2ReceiveWindowSettings(t *testing.T) {
 				t.Fatal("request did not stop")
 			}
 		})
+	}
+}
+
+func TestPingPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		period    time.Duration
+		browser   string
+		timer     time.Duration
+		onRequest bool
+	}{
+		{0, "chrome", 0, true},
+		{0, "firefox", 58 * time.Second, false},
+		{0, "safari", 45 * time.Second, false},
+		{16 * time.Second, "chrome", 16 * time.Second, false},
+		{16 * time.Second, "firefox", 16 * time.Second, false},
+		{-1, "chrome", 0, false},
+		{-1, "firefox", 0, false},
+	} {
+		if timer, onRequest := pingPolicy(tc.period, tc.browser); timer != tc.timer || onRequest != tc.onRequest {
+			t.Errorf("%v %s: got %v, %v", tc.period, tc.browser, timer, onRequest)
+		}
 	}
 }

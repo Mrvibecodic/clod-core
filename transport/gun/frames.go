@@ -3,6 +3,7 @@ package gun
 import (
 	"encoding/binary"
 	"net"
+	"sync/atomic"
 	"time"
 
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -18,14 +19,21 @@ const (
 	frameData         = 0x0
 	frameHeaders      = 0x1
 	frameRSTStream    = 0x3
+	framePing         = 0x6
 	frameWindowUpdate = 0x8
 
-	flagEndStream = 0x1
-	flagPadded    = 0x8
+	flagEndStream  = 0x1
+	flagEndHeaders = 0x4
+	flagPadded     = 0x8
 
 	maxWindowStep  = 256 << 10
 	connWindowStep = 4 << 20
 	maxHeldWindows = 1024
+
+	quietBeforePing  = 10 * time.Second
+	silentTimeout    = 15 * time.Second
+	quietBeforeClose = 60 * time.Second
+	silenceStep      = 5 * time.Second
 
 	minFirstPadding   = 190
 	minHeadersPadding = 40
@@ -89,6 +97,15 @@ type frameConn struct {
 	records *tlsC.RecordWriter
 	short   map[uint32]int
 	pad     bool
+
+	onSilent func()
+	asked    bool
+	pingID   uint64
+	lastRead atomic.Int64
+	pinging  atomic.Bool
+	writing  atomic.Bool
+	watched  atomic.Bool
+	closed   atomic.Bool
 }
 
 func newFrameConn(conn net.Conn, browser string) *frameConn {
@@ -104,7 +121,12 @@ func newFrameConn(conn net.Conn, browser string) *frameConn {
 
 // NewWindowConn копит WINDOW_UPDATE, как браузер, а при заданном окне отдаёт их
 // на 1/16 окна, но не реже чем на 256 КБ. Остальные кадры проходят без изменений.
-func NewWindowConn(conn net.Conn, window int, browser string) net.Conn {
+//
+// С onSilent соединение проверяется, как в Chrome: PING уходит только вместе с
+// запросом после quietBeforePing тишины. Нет ответа или запись зависла —
+// onSilent уводит новые запросы, а начатые ждут, пока тишина не продлится
+// quietBeforeClose.
+func NewWindowConn(conn net.Conn, window int, browser string, onSilent func()) net.Conn {
 	steps := stepsOf(browser)
 	if window != 0 {
 		step := window / 16
@@ -113,13 +135,16 @@ func NewWindowConn(conn net.Conn, window int, browser string) net.Conn {
 		}
 		steps = windowSteps{stream: uint32(step), conn: connWindowStep}
 	}
-	return &frameConn{
-		Conn:  conn,
-		plain: true,
-		skip:  clientPrefaceLen,
-		steps: steps,
-		held:  make(map[uint32]heldWindow),
+	c := &frameConn{
+		Conn:     conn,
+		plain:    true,
+		skip:     clientPrefaceLen,
+		steps:    steps,
+		held:     make(map[uint32]heldWindow),
+		onSilent: onSilent,
 	}
+	c.lastRead.Store(time.Now().UnixNano())
+	return c
 }
 
 func (c *frameConn) NetConn() net.Conn {
@@ -129,11 +154,33 @@ func (c *frameConn) NetConn() net.Conn {
 	return nil
 }
 
+func (c *frameConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.onSilent != nil {
+		c.lastRead.Store(time.Now().UnixNano())
+		c.pinging.Store(false)
+	}
+	return n, err
+}
+
+func (c *frameConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
 func (c *frameConn) Write(b []byte) (int, error) {
+	if c.onSilent != nil {
+		c.writing.Store(true)
+		defer c.writing.Store(false)
+		c.watch()
+	}
 	total := len(b)
 	if c.padding == 0 && c.skip >= total {
 		n, err := c.Conn.Write(b)
 		c.skip -= n
+		if err == nil {
+			err = c.pingAsked()
+		}
 		return n, err
 	}
 	c.out = c.out[:0]
@@ -165,6 +212,9 @@ func (c *frameConn) Write(b []byte) (int, error) {
 	if err := c.flush(); err != nil {
 		return 0, err
 	}
+	if err := c.pingAsked(); err != nil {
+		return 0, err
+	}
 	return total, nil
 }
 
@@ -175,6 +225,70 @@ func (c *frameConn) flush() error {
 	err := c.send()
 	c.out = c.out[:0]
 	return err
+}
+
+// pingAsked шлёт PING за заголовками запроса.
+func (c *frameConn) pingAsked() error {
+	if !c.asked || c.skip > 0 || c.filled > 0 {
+		return nil
+	}
+	c.asked = false
+	if !c.quiet() {
+		return nil
+	}
+	return c.ping()
+}
+
+func (c *frameConn) quiet() bool {
+	return c.onSilent != nil && !c.pinging.Load() && c.quietFor() > quietBeforePing
+}
+
+func (c *frameConn) ping() error {
+	c.pinging.Store(true)
+	c.pingID++
+	frame := append(make([]byte, 0, frameHeaderLen+8), 0, 0, 8, framePing, 0, 0, 0, 0, 0)
+	_, err := c.Conn.Write(binary.BigEndian.AppendUint64(frame, c.pingID))
+	return err
+}
+
+// quietFor считает и сон устройства.
+func (c *frameConn) quietFor() time.Duration {
+	return time.Duration(time.Now().UnixNano() - c.lastRead.Load())
+}
+
+// watch следит за тишиной, пока ждут ответа на PING или конца записи. Сон
+// устройства сюда не входит: после него соединению тоже дают silentTimeout.
+func (c *frameConn) watch() {
+	if !c.watched.CompareAndSwap(false, true) {
+		return
+	}
+	last, waited := c.lastRead.Load(), time.Duration(0)
+	var look func()
+	look = func() {
+		if c.closed.Load() {
+			return
+		}
+		if !c.pinging.Load() && !c.writing.Load() {
+			c.watched.Store(false)
+			if c.pinging.Load() || c.writing.Load() {
+				c.watch()
+			}
+			return
+		}
+		waited += silenceStep
+		if read := c.lastRead.Load(); read != last {
+			last, waited = read, 0
+		}
+		if waited > silentTimeout {
+			if c.quietFor() >= quietBeforeClose {
+				_ = c.Close()
+				return
+			}
+			c.onSilent()
+		}
+		time.AfterFunc(silenceStep, look)
+	}
+	time.AfterFunc(silenceStep, look)
 }
 
 func (c *frameConn) send() (err error) {
@@ -205,7 +319,16 @@ func (c *frameConn) frame() error {
 		if !c.plain {
 			c.data(stream, length)
 		}
+		if length > 0 && c.quiet() {
+			if err := c.flush(); err != nil {
+				return err
+			}
+			if err := c.ping(); err != nil {
+				return err
+			}
+		}
 	case frameHeaders:
+		c.asked = c.onSilent != nil && c.head[4]&flagEndHeaders != 0
 		if !c.plain && c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
 			least := minHeadersPadding
 			if !c.padded {
