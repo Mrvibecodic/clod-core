@@ -548,7 +548,7 @@ func TestWindowConn(t *testing.T) {
 	})
 	for _, size := range []int{1, 13, len(input)} {
 		sent := &sentFrames{}
-		conn := NewWindowConn(sent, window, "")
+		conn := NewWindowConn(sent, window, "", nil)
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {

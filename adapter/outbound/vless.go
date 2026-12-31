@@ -706,8 +706,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 			ReuseConfig:          reuseCfg,
 		}
 
-		makeTransport := func() http.RoundTripper {
-			return xhttp.NewTransport(
+		makeTransport := func() (transport http.RoundTripper) {
+			transport = xhttp.NewTransport(
 				func(ctx context.Context) (net.Conn, error) {
 					return v.dialer.DialContext(ctx, "tcp", v.addr)
 				},
@@ -756,7 +756,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 				hKeepAlivePeriod,
 				h2ReceiveWindow,
 				browser,
+				func() { v.xhttpClient.Leave(transport) },
 			)
+			return transport
 		}
 		var makeDownloadTransport func() http.RoundTripper
 
@@ -874,8 +876,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 
 			cfg.DownloadConfig = &downloadCfg
 
-			makeDownloadTransport = func() http.RoundTripper {
-				return xhttp.NewTransport(
+			makeDownloadTransport = func() (transport http.RoundTripper) {
+				transport = xhttp.NewTransport(
 					func(ctx context.Context) (net.Conn, error) {
 						return v.dialer.DialContext(ctx, "tcp", downloadAddr)
 					},
@@ -954,7 +956,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 					downloadHKeepAlivePeriod,
 					downloadH2ReceiveWindow,
 					downloadBrowser,
+					func() { v.xhttpClient.Leave(transport) },
 				)
+				return transport
 			}
 		}
 

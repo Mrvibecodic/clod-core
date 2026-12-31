@@ -1,6 +1,10 @@
 package xhttp
 
-import "time"
+import (
+	"time"
+
+	"github.com/metacubex/http"
+)
 
 // Retire has the client's next sessions open over new connections and reports
 // whether there were connections to set aside. Those are left alone: their
@@ -28,6 +32,32 @@ func (c *Client) Retire() bool {
 	}
 	c.setPoolsAsideLocked(true)
 	return true
+}
+
+// Leave sets aside only the connection of transport, one the maker returned,
+// and only if new sessions still open over it.
+func (c *Client) Leave(transport http.RoundTripper) {
+	defer c.lockPools()()
+	for _, m := range c.pools() {
+		for i, entry := range m.entries {
+			made := entry.transport
+			if coalescing, ok := made.(*coalescingTransport); ok {
+				made = coalescing.Transport
+			}
+			if made != transport {
+				continue
+			}
+			busy := 0
+			if entry.openUsage.Load() > 0 {
+				busy = 1
+			}
+			if !c.aside.Full(busy) {
+				m.entries = append(append([]*reuseEntry(nil), m.entries[:i]...), m.entries[i+1:]...)
+				c.aside.Add(true, c.closeWhenIdle, entry)
+			}
+			return
+		}
+	}
 }
 
 func (c *Client) pools() (pools []*ReuseManager) {

@@ -52,7 +52,7 @@ func recordTestClient(t *testing.T, mode string, handler func(net.Conn)) (*Clien
 			}
 			sent.Conn = tlsConn
 			return sent, nil
-		}, nil, []string{"h2"}, 0, 0, "")
+		}, nil, []string{"h2"}, 0, 0, "", nil)
 	}
 	client, err := NewClient(&Config{Host: "example.com", Path: "/xhttp", Mode: mode, ReuseConfig: &ReuseConfig{MaxConnections: "1"}}, makeTransport, nil, false)
 	if err != nil {
@@ -173,7 +173,7 @@ func TestHTTP1PostGoesInOneWrite(t *testing.T) {
 		return NewTransport(func(ctx context.Context) (net.Conn, error) {
 			conn, err := new(net.Dialer).DialContext(ctx, "tcp", server.Listener.Addr().String())
 			return writeConn{conn, writes}, err
-		}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"http/1.1"}, 0, 0, "")
+		}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"http/1.1"}, 0, 0, "", nil)
 	})()
 	req, _ := http.NewRequest("POST", "https://example.com/xhttp", nil)
 	body := bytes.Repeat([]byte{7}, 500)
