@@ -1,3 +1,5 @@
+//go:debug asynctimerchan=0
+
 //go:build go1.25
 
 package xhttp
