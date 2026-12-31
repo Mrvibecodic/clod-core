@@ -25,6 +25,23 @@ func (c *Client) Retire() bool {
 	return true
 }
 
+// leave sets aside only stuck, and only if new streams still open over it.
+func (c *Client) leave(stuck *Transport) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	busy := 0
+	if stuck.count.Load() > 0 {
+		busy = 1
+	}
+	for i, t := range c.transports {
+		if t == stuck && !c.aside.Full(busy) {
+			c.transports = append(append([]*Transport(nil), c.transports[:i]...), c.transports[i+1:]...)
+			c.aside.Add(true, (*Transport).closeAfterIdle, stuck)
+			return
+		}
+	}
+}
+
 // CloseRetired closes the connections the client has set aside, whatever
 // streams they still carry. They are no longer the client's to hand out, so
 // closing the client alone would leave them open.

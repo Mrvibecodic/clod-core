@@ -283,6 +283,8 @@ type Transport struct {
 	closeOnce sync.Once
 	count     atomic.Int64
 	stage     *C.ConnStage
+
+	onSilent func()
 }
 
 func (t *Transport) Close() error {
@@ -299,6 +301,11 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		browser = tlsC.BrowserOf(tlsConfig.ClientFingerprint)
 	}
 	stage := C.NewConnStage()
+	wrap := &Transport{cfg: gunCfg, stage: stage}
+	pingInterval := time.Duration(gunCfg.PingInterval) * time.Second
+	if pingInterval < 0 {
+		pingInterval = 0
+	}
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
 		defer cancel()
@@ -331,7 +338,11 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 				return nil, fmt.Errorf("http2: unexpected ALPN protocol %s, want %s", p, Http2NextProtoTLS)
 			}
 		}
-		return newFrameConn(conn, browser), nil
+		onSilent := wrap.onSilent
+		if gunCfg.PingInterval != 0 {
+			onSilent = nil
+		}
+		return newFrameConn(conn, browser, onSilent), nil
 	}
 
 	// use h2c mode to disallow the net/http fallback to http1.1
@@ -341,7 +352,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
-	transport := &http.Transport{
+	wrap.transport = &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			wrapped, err := dialFunc(ctx, network, addr)
 			if err != nil {
@@ -352,21 +363,14 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		Protocols:          protocols,
 		DisableCompression: true,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
+			SendPingTimeout: pingInterval, // If zero, no health check is performed,
 			PingTimeout:     0,
 
 			MaxReceiveBufferPerStream: DefaultWindow(browser),
 		},
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	wrap := &Transport{
-		transport: transport,
-		cfg:       gunCfg,
-		ctx:       ctx,
-		cancel:    cancel,
-		stage:     stage,
-	}
+	wrap.ctx, wrap.cancel = context.WithCancel(context.Background())
 	return wrap
 }
 
@@ -460,12 +464,17 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 	if maxConnections == 0 && minStreams == 0 && maxStreams == 0 {
 		maxConnections = 1
 	}
-	return &Client{
+	c := &Client{
 		maxConnections: maxConnections,
 		minStreams:     minStreams,
 		maxStreams:     maxStreams,
-		maker:          maker,
 	}
+	c.maker = func() *Transport {
+		t := maker()
+		t.onSilent = func() { c.leave(t) }
+		return t
+	}
+	return c
 }
 
 func (c *Client) Dial() (net.Conn, error) {

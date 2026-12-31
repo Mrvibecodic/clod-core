@@ -83,7 +83,7 @@ func TestFrameConn(t *testing.T) {
 	})
 	for _, size := range []int{1, 7, 13, 4096, len(input)} {
 		sent := &sentFrames{}
-		conn := newFrameConn(sent, "")
+		conn := newFrameConn(sent, "", nil)
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {
@@ -120,7 +120,7 @@ func TestFrameConn(t *testing.T) {
 
 func TestFrameConnStreams(t *testing.T) {
 	sent := &sentFrames{}
-	conn := newFrameConn(sent, "")
+	conn := newFrameConn(sent, "", nil)
 	if _, err := conn.Write(clientFrames(t, func(f *http2.Framer) {
 		for i := uint32(0); i < 3*maxHeldWindows; i++ {
 			f.WriteWindowUpdate(2*i+1, 10)
@@ -149,7 +149,7 @@ func TestFrameConnRequests(t *testing.T) {
 	})
 	for _, size := range []int{1, 30, len(input)} {
 		sent := &sentFrames{}
-		conn := newFrameConn(sent, "")
+		conn := newFrameConn(sent, "", nil)
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {
@@ -277,7 +277,7 @@ func TestTransportDownload(t *testing.T) {
 func TestFrameConnLong(t *testing.T) {
 	block := make([]byte, 16384)
 	sent := &sentFrames{}
-	if _, err := newFrameConn(sent, "").Write(clientFrames(t, func(f *http2.Framer) {
+	if _, err := newFrameConn(sent, "", nil).Write(clientFrames(t, func(f *http2.Framer) {
 		f.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block, EndHeaders: true})
 	})); err != nil {
 		t.Fatal(err)
@@ -288,7 +288,7 @@ func TestFrameConnLong(t *testing.T) {
 }
 
 func TestFrameConnShort(t *testing.T) {
-	conn := newFrameConn(&sentFrames{}, "")
+	conn := newFrameConn(&sentFrames{}, "", nil)
 	write := func(b []byte, want bool) {
 		t.Helper()
 		conn.pad = false
@@ -515,7 +515,7 @@ func TestFrameConnClose(t *testing.T) {
 	raw := &stuckConn{Conn: client, closed: make(chan struct{})}
 	transport := &http.Transport{
 		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
-			return newFrameConn(&stuckTLSConn{raw, raw}, ""), nil
+			return newFrameConn(&stuckTLSConn{raw, raw}, "", nil), nil
 		},
 		Protocols: new(http.Protocols),
 	}
