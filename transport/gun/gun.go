@@ -294,6 +294,10 @@ func (t *Transport) Close() error {
 }
 
 func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Transport {
+	browser := tlsC.Chrome
+	if tlsConfig != nil {
+		browser = tlsC.BrowserOf(tlsConfig.ClientFingerprint)
+	}
 	stage := C.NewConnStage()
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
@@ -327,7 +331,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 				return nil, fmt.Errorf("http2: unexpected ALPN protocol %s, want %s", p, Http2NextProtoTLS)
 			}
 		}
-		return newFrameConn(conn), nil
+		return newFrameConn(conn, browser), nil
 	}
 
 	// use h2c mode to disallow the net/http fallback to http1.1
@@ -351,7 +355,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
 			PingTimeout:     0,
 
-			MaxReceiveBufferPerStream: DefaultWindow,
+			MaxReceiveBufferPerStream: DefaultWindow(browser),
 		},
 	}
 

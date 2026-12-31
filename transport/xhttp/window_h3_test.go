@@ -41,7 +41,7 @@ func TestH3StoppedDownloadsLeaveRoom(t *testing.T) {
 
 	transport := NewTransport(nil, nil, func(ctx context.Context, cfg *quic.Config) (*quic.Conn, error) {
 		return quic.DialAddr(ctx, socket.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, cfg)
-	}, []string{"h3"}, 0, 0)
+	}, []string{"h3"}, 0, 0, "")
 	defer transport.(io.Closer).Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

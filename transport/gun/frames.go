@@ -3,6 +3,7 @@ package gun
 import (
 	"encoding/binary"
 	"net"
+	"time"
 
 	tlsC "github.com/metacubex/mihomo/component/tls"
 
@@ -22,11 +23,9 @@ const (
 	flagEndStream = 0x1
 	flagPadded    = 0x8
 
-	streamWindow     = 4 << 20
-	streamWindowStep = 256 << 10
-	connWindowStep   = 4 << 20
-	DefaultWindow    = streamWindow + streamWindowStep
-	maxHeldWindows   = 1024
+	maxWindowStep  = 256 << 10
+	connWindowStep = 4 << 20
+	maxHeldWindows = 1024
 
 	minFirstPadding   = 190
 	minHeadersPadding = 40
@@ -39,16 +38,52 @@ const (
 	maxHunk = tlsC.MaxRecord - frameHeaderLen - 5 - 1 - 2
 )
 
+// windowSteps — сколько принятых байт браузер копит до WINDOW_UPDATE потока и соединения.
+type windowSteps struct {
+	stream, conn uint32
+	// late — подтверждение уходит и раньше шага, если прошлое было так давно.
+	late time.Duration
+	// apart — каждое подтверждение идёт своей записью TLS.
+	apart bool
+}
+
+func stepsOf(browser string) windowSteps {
+	switch browser {
+	case tlsC.Firefox:
+		return windowSteps{stream: 4 << 20, conn: 4 << 20}
+	case tlsC.Safari:
+		return windowSteps{stream: 500000, conn: 5 << 20}
+	}
+	return windowSteps{stream: 3 << 20, conn: 15 << 19, late: 5 * time.Second, apart: true}
+}
+
+// DefaultWindow — окно потока. Пока подтверждение копится, серверу остаётся не
+// меньше 3 МБ. Окно больше растит очередь: рядом с загрузками запросы ждут дольше.
+func DefaultWindow(browser string) int {
+	switch browser {
+	case tlsC.Firefox:
+		return 7 << 20
+	case tlsC.Safari:
+		return 9 << 19
+	}
+	return 6 << 20
+}
+
+type heldWindow struct {
+	bytes uint32
+	since time.Time
+}
+
 type frameConn struct {
 	net.Conn
 	skip    int
 	padding int
 	padded  bool
 	plain   bool
-	step    uint32
+	steps   windowSteps
 	head    [windowUpdateLen]byte
 	filled  int
-	held    map[uint32]uint32
+	held    map[uint32]heldWindow
 	out     []byte
 
 	records *tlsC.RecordWriter
@@ -56,33 +91,34 @@ type frameConn struct {
 	pad     bool
 }
 
-func newFrameConn(conn net.Conn) *frameConn {
+func newFrameConn(conn net.Conn, browser string) *frameConn {
 	return &frameConn{
 		Conn:    conn,
 		skip:    clientPrefaceLen,
-		step:    streamWindowStep,
-		held:    make(map[uint32]uint32),
+		steps:   stepsOf(browser),
+		held:    make(map[uint32]heldWindow),
 		records: tlsC.NewRecordWriter(conn),
 		short:   make(map[uint32]int),
 	}
 }
 
-// NewWindowConn копит WINDOW_UPDATE и отдаёт их одним кадром на 1/16 окна, но не
-// реже чем на 256 КБ. Остальные кадры проходят без изменений.
-func NewWindowConn(conn net.Conn, window int) net.Conn {
-	if window == 0 {
-		window = streamWindow
-	}
-	step := window / 16
-	if step > streamWindowStep {
-		step = streamWindowStep
+// NewWindowConn копит WINDOW_UPDATE, как браузер, а при заданном окне отдаёт их
+// на 1/16 окна, но не реже чем на 256 КБ. Остальные кадры проходят без изменений.
+func NewWindowConn(conn net.Conn, window int, browser string) net.Conn {
+	steps := stepsOf(browser)
+	if window != 0 {
+		step := window / 16
+		if step > maxWindowStep {
+			step = maxWindowStep
+		}
+		steps = windowSteps{stream: uint32(step), conn: connWindowStep}
 	}
 	return &frameConn{
 		Conn:  conn,
 		plain: true,
 		skip:  clientPrefaceLen,
-		step:  uint32(step),
-		held:  make(map[uint32]uint32),
+		steps: steps,
+		held:  make(map[uint32]heldWindow),
 	}
 }
 
@@ -121,16 +157,24 @@ func (c *frameConn) Write(b []byte) (int, error) {
 		c.filled += n
 		b = b[n:]
 		if c.filled == want {
-			c.frame()
+			if err := c.frame(); err != nil {
+				return 0, err
+			}
 		}
 	}
-	if len(c.out) == 0 {
-		return total, nil
-	}
-	if err := c.send(); err != nil {
+	if err := c.flush(); err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+func (c *frameConn) flush() error {
+	if len(c.out) == 0 {
+		return nil
+	}
+	err := c.send()
+	c.out = c.out[:0]
+	return err
 }
 
 func (c *frameConn) send() (err error) {
@@ -144,16 +188,16 @@ func (c *frameConn) send() (err error) {
 	return
 }
 
-func (c *frameConn) frame() {
+func (c *frameConn) frame() error {
 	length := int(c.head[0])<<16 | int(c.head[1])<<8 | int(c.head[2])
 	stream := binary.BigEndian.Uint32(c.head[5:]) & 0x7fffffff
 	switch c.head[3] {
 	case frameWindowUpdate:
 		if c.filled == windowUpdateLen {
 			c.filled = 0
-			c.hold(stream, binary.BigEndian.Uint32(c.head[frameHeaderLen:])&0x7fffffff)
+			return c.hold(stream, binary.BigEndian.Uint32(c.head[frameHeaderLen:])&0x7fffffff)
 		}
-		return
+		return nil
 	case frameRSTStream:
 		delete(c.held, stream)
 		delete(c.short, stream)
@@ -180,6 +224,7 @@ func (c *frameConn) frame() {
 	c.filled = 0
 	c.skip = length
 	c.endFrame()
+	return nil
 }
 
 func (c *frameConn) data(stream uint32, length int) {
@@ -202,27 +247,48 @@ func (c *frameConn) endFrame() {
 	}
 }
 
-func (c *frameConn) hold(stream, increment uint32) {
-	step := c.step
+func (c *frameConn) hold(stream, increment uint32) error {
+	step := c.steps.stream
 	if stream == 0 {
-		step = connWindowStep
+		step = c.steps.conn
 	}
-	c.held[stream] += increment
-	if c.held[stream] >= step {
-		c.release(stream)
+	held, ok := c.held[stream]
+	if !ok {
+		held.since = time.Now()
 	}
-	if len(c.held) > maxHeldWindows {
-		for stream := range c.held {
-			c.release(stream)
+	held.bytes += increment
+	c.held[stream] = held
+	if held.bytes >= step || c.steps.late > 0 && time.Since(held.since) >= c.steps.late {
+		if err := c.release(stream); err != nil {
+			return err
 		}
 	}
+	if len(c.held) > maxHeldWindows {
+		for stream, held := range c.held {
+			if held.bytes > 0 {
+				c.update(stream, held.bytes)
+			}
+		}
+		c.held = make(map[uint32]heldWindow)
+	}
+	return nil
 }
 
-func (c *frameConn) release(stream uint32) {
+func (c *frameConn) release(stream uint32) error {
+	if c.steps.apart && len(c.out) == windowUpdateLen && c.out[3] == frameWindowUpdate {
+		if err := c.flush(); err != nil {
+			return err
+		}
+	}
+	c.update(stream, c.held[stream].bytes)
+	c.held[stream] = heldWindow{since: time.Now()}
+	return nil
+}
+
+func (c *frameConn) update(stream, increment uint32) {
 	c.out = append(c.out, 0, 0, 4, frameWindowUpdate, 0)
 	c.out = binary.BigEndian.AppendUint32(c.out, stream)
-	c.out = binary.BigEndian.AppendUint32(c.out, c.held[stream])
-	delete(c.held, stream)
+	c.out = binary.BigEndian.AppendUint32(c.out, increment)
 }
 
 func putFrameLength(b []byte, n int) {

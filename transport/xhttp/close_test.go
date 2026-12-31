@@ -53,7 +53,7 @@ func TestAbortedDownloadReturnsWindowOnce(t *testing.T) {
 	defer listener.Close()
 	rt := NewTransport(func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
-	}, func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }, nil, []string{"h2"}, -1, 0).(*http.Transport)
+	}, func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }, nil, []string{"h2"}, -1, 0, "").(*http.Transport)
 	defer rt.CloseIdleConnections()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

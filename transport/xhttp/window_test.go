@@ -19,7 +19,7 @@ func TestH2ReceiveWindowSettings(t *testing.T) {
 		configured int
 		want       uint32
 	}{
-		{"default", 0, 4 << 20},
+		{"default", 0, 6 << 20},
 		{"8MiB", 8 << 20, 8 << 20},
 		{"16MiB", 16 << 20, 16 << 20},
 	} {
@@ -30,7 +30,7 @@ func TestH2ReceiveWindowSettings(t *testing.T) {
 			server.SetDeadline(time.Now().Add(5 * time.Second))
 			rt := NewTransport(func(context.Context) (net.Conn, error) { return client, nil },
 				func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil },
-				nil, []string{"h2"}, -1, tc.configured).(*http.Transport)
+				nil, []string{"h2"}, -1, tc.configured, "").(*http.Transport)
 			defer rt.CloseIdleConnections()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

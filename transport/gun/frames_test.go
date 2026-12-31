@@ -67,7 +67,8 @@ func clientFrames(t *testing.T, write func(*http2.Framer)) []byte {
 }
 
 func TestFrameConn(t *testing.T) {
-	const chunk = 8 << 10
+	const chunk = 16 << 10
+	steps := stepsOf("")
 	input := clientFrames(t, func(f *http2.Framer) {
 		f.WriteSettings(http2.Setting{ID: http2.SettingEnablePush, Val: 0})
 		f.WriteWindowUpdate(0, 1<<30)
@@ -77,12 +78,12 @@ func TestFrameConn(t *testing.T) {
 		}
 		f.WriteWindowUpdate(3, chunk)
 		f.WriteRSTStream(3, http2.ErrCodeCancel)
-		f.WriteWindowUpdate(3, streamWindowStep-1)
+		f.WriteWindowUpdate(3, steps.stream-1)
 		f.WriteData(1, true, []byte("end"))
 	})
 	for _, size := range []int{1, 7, 13, 4096, len(input)} {
 		sent := &sentFrames{}
-		conn := newFrameConn(sent)
+		conn := newFrameConn(sent, "")
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {
@@ -105,10 +106,10 @@ func TestFrameConn(t *testing.T) {
 		if others != 3 {
 			t.Fatalf("size %d: got %d", size, others)
 		}
-		if got := updates[0]; len(got) != 3 || got[0] != 1<<30 || got[1] != connWindowStep || got[2] != connWindowStep {
+		if got := updates[0]; len(got) != 3 || got[0] != 1<<30 || got[1] != steps.conn || got[2] != steps.conn {
 			t.Fatalf("size %d: got %v", size, got)
 		}
-		if got := updates[1]; len(got) != 1024*chunk/streamWindowStep || got[0] != streamWindowStep {
+		if got := updates[1]; len(got) != 1024*chunk/int(steps.stream) || got[0] != steps.stream {
 			t.Fatalf("size %d: got %d, %v", size, len(got), got[0])
 		}
 		if got := updates[3]; len(got) != 0 {
@@ -119,7 +120,7 @@ func TestFrameConn(t *testing.T) {
 
 func TestFrameConnStreams(t *testing.T) {
 	sent := &sentFrames{}
-	conn := newFrameConn(sent)
+	conn := newFrameConn(sent, "")
 	if _, err := conn.Write(clientFrames(t, func(f *http2.Framer) {
 		for i := uint32(0); i < 3*maxHeldWindows; i++ {
 			f.WriteWindowUpdate(2*i+1, 10)
@@ -148,7 +149,7 @@ func TestFrameConnRequests(t *testing.T) {
 	})
 	for _, size := range []int{1, 30, len(input)} {
 		sent := &sentFrames{}
-		conn := newFrameConn(sent)
+		conn := newFrameConn(sent, "")
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {
@@ -268,7 +269,7 @@ func TestTransportDownload(t *testing.T) {
 		records++
 		b = b[n:]
 	}
-	if limit := 2*message*messages/streamWindowStep + 20; records > limit {
+	if limit := 20; records > limit {
 		t.Fatalf("got %d, limit %d", records, limit)
 	}
 }
@@ -276,7 +277,7 @@ func TestTransportDownload(t *testing.T) {
 func TestFrameConnLong(t *testing.T) {
 	block := make([]byte, 16384)
 	sent := &sentFrames{}
-	if _, err := newFrameConn(sent).Write(clientFrames(t, func(f *http2.Framer) {
+	if _, err := newFrameConn(sent, "").Write(clientFrames(t, func(f *http2.Framer) {
 		f.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block, EndHeaders: true})
 	})); err != nil {
 		t.Fatal(err)
@@ -287,7 +288,7 @@ func TestFrameConnLong(t *testing.T) {
 }
 
 func TestFrameConnShort(t *testing.T) {
-	conn := newFrameConn(&sentFrames{})
+	conn := newFrameConn(&sentFrames{}, "")
 	write := func(b []byte, want bool) {
 		t.Helper()
 		conn.pad = false
@@ -514,7 +515,7 @@ func TestFrameConnClose(t *testing.T) {
 	raw := &stuckConn{Conn: client, closed: make(chan struct{})}
 	transport := &http.Transport{
 		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
-			return newFrameConn(&stuckTLSConn{raw, raw}), nil
+			return newFrameConn(&stuckTLSConn{raw, raw}, ""), nil
 		},
 		Protocols: new(http.Protocols),
 	}
@@ -547,7 +548,7 @@ func TestWindowConn(t *testing.T) {
 	})
 	for _, size := range []int{1, 13, len(input)} {
 		sent := &sentFrames{}
-		conn := NewWindowConn(sent, window)
+		conn := NewWindowConn(sent, window, "")
 		for b := input; len(b) > 0; {
 			n := size
 			if n > len(b) {

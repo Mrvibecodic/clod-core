@@ -663,9 +663,6 @@ func NewVless(option VlessOption) (*Vless, error) {
 		if h2ReceiveWindow < 0 || int64(h2ReceiveWindow) > 1<<31-1 {
 			return nil, fmt.Errorf("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
 		}
-		if h2ReceiveWindow == 0 {
-			h2ReceiveWindow = gun.DefaultWindow
-		}
 		var hKeepAlivePeriod time.Duration
 
 		var reuseCfg *xhttp.ReuseConfig
@@ -679,6 +676,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 			hKeepAlivePeriod = time.Duration(option.XHTTPOpts.ReuseSettings.HKeepAlivePeriod) * time.Second
 		}
+
+		browser := tlsC.BrowserOf(option.ClientFingerprint)
 
 		cfg := &xhttp.Config{
 			Host:                 requestHost,
@@ -756,6 +755,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 				v.option.ALPN,
 				hKeepAlivePeriod,
 				h2ReceiveWindow,
+				browser,
 			)
 		}
 		var makeDownloadTransport func() http.RoundTripper
@@ -858,6 +858,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			downloadCfg := *cfg // make a copy
 			downloadCfg.Host = downloadHost
 			downloadCfg.Path = lo.FromPtrOr(ds.Path, v.option.XHTTPOpts.Path)
+			downloadBrowser := tlsC.BrowserOf(downloadClientFingerprint)
 			downloadCfg.Headers = lo.FromPtrOr(ds.Headers, v.option.XHTTPOpts.Headers)
 
 			if ds.ReuseSettings != nil {
@@ -952,6 +953,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					downloadALPN,
 					downloadHKeepAlivePeriod,
 					downloadH2ReceiveWindow,
+					downloadBrowser,
 				)
 			}
 		}
