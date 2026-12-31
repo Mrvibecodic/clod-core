@@ -1,11 +1,8 @@
-package xhttp
+package h2dial
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"runtime"
@@ -22,7 +19,7 @@ import (
 )
 
 // transportGoroutines — горутины, в стеке которых есть HTTP-транспорт или
-// XHTTP. Остальное (тестовый раннер, рантайм) счёту не мешает.
+// склейка. Остальное (тестовый раннер, рантайм) счёту не мешает.
 func transportGoroutines() (int, string) {
 	buf := make([]byte, 1<<22)
 	buf = buf[:runtime.Stack(buf, true)]
@@ -32,7 +29,7 @@ func transportGoroutines() (int, string) {
 		if strings.Contains(g, "leakCheck") || strings.Contains(g, "transportGoroutines") {
 			continue
 		}
-		if strings.Contains(g, "github.com/metacubex/http.") || strings.Contains(g, "mihomo/transport/xhttp.") {
+		if strings.Contains(g, "github.com/metacubex/http.") || strings.Contains(g, "mihomo/transport/h2dial.") {
 			n++
 			leaked.WriteString(g)
 			leaked.WriteString("\n\n")
@@ -61,7 +58,6 @@ func leakCheck(t *testing.T) {
 	})
 }
 
-// closeTransport закрывает транспорт так же, как это делает клиент XHTTP.
 func closeTransport(t *testing.T, rt http.RoundTripper) {
 	t.Cleanup(func() { httputils.CloseTransport(rt) })
 }
@@ -185,19 +181,17 @@ func TestCoalesceDialsRecoversAfterAbandonedDial(t *testing.T) {
 	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	var calls atomic.Int64
 	hungDone := make(chan struct{})
-	rt := CoalesceDials(func() http.RoundTripper {
-		return NewTransport(func(ctx context.Context) (net.Conn, error) {
-			if calls.Add(1) == 1 {
-				// Первый dial висит, как рукопожатие под блокировкой.
-				<-ctx.Done()
-				close(hungDone)
-				return nil, ctx.Err()
-			}
-			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-			return tc, tc.HandshakeContext(ctx)
-		}, nil, nil, 0, 0, "", nil)
+	rt := transportMaker(func(ctx context.Context) (net.Conn, error) {
+		if calls.Add(1) == 1 {
+			// Первый dial висит, как рукопожатие под блокировкой.
+			<-ctx.Done()
+			close(hungDone)
+			return nil, ctx.Err()
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
+		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+		return tc, tc.HandshakeContext(ctx)
 	})()
 	closeTransport(t, rt)
 
@@ -352,99 +346,4 @@ func TestCoalesceDialsChurn(t *testing.T) {
 		t.Fatalf("%d of %d round trips outlived their deadline by more than 1s", got, calls.Load())
 	}
 	t.Logf("%d round trips, %d dials", calls.Load(), d.dials.Load())
-}
-
-// Полный путь клиента XHTTP: NewClient (он и ставит склейку) против
-// серверной части XHTTP по TLS h2. С max-connections=1 все сессии всех
-// режимов идут через одно TCP-соединение, данные доходят без искажений.
-func TestCoalesceDialsXHTTPClientModes(t *testing.T) {
-	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
-		t.Run(mode, func(t *testing.T) {
-			leakCheck(t)
-			handler, err := NewServerHandler(ServerOption{
-				// Паддинг stream-up спит между записями по 20-80 с и замечает
-				// закрытый поток только после сна: в проверку утечек клиента
-				// эта серверная горутина не входит.
-				Config: Config{Path: "/xhttp", Mode: mode, ScStreamUpServerSecs: "0"},
-				ConnHandler: func(conn net.Conn) {
-					defer conn.Close()
-					io.Copy(conn, conn)
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			srv := httptest.NewUnstartedServer(handler)
-			srv.EnableHTTP2 = true
-			srv.StartTLS()
-			t.Cleanup(srv.Close)
-			addr := srv.Listener.Addr().String()
-
-			var d dialCounter
-			makeTransport := func() http.RoundTripper {
-				return NewTransport(func(ctx context.Context) (net.Conn, error) {
-					d.dials.Add(1)
-					time.Sleep(20 * time.Millisecond)
-					c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-					if err != nil {
-						return nil, err
-					}
-					return d.track(c), nil
-				}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-					tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-					return tc, tc.HandshakeContext(ctx)
-				}, nil, nil, 0, 0, "", nil)
-			}
-			client, err := NewClient(&Config{
-				Host:        "example.com",
-				Path:        "/xhttp",
-				Mode:        mode,
-				ReuseConfig: &ReuseConfig{MaxConnections: "1"},
-			}, makeTransport, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { client.Close() })
-
-			const sessions = 30
-			var wg sync.WaitGroup
-			errs := make(chan error, sessions)
-			for i := 0; i < sessions; i++ {
-				wg.Add(1)
-				go func(i int) {
-					defer wg.Done()
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					conn, err := client.Dial(ctx)
-					if err != nil {
-						errs <- fmt.Errorf("session %d dial: %w", i, err)
-						return
-					}
-					defer conn.Close()
-					conn.SetDeadline(time.Now().Add(10 * time.Second))
-					msg := bytes.Repeat([]byte(fmt.Sprintf("session-%02d;", i)), 200)
-					if _, err := conn.Write(msg); err != nil {
-						errs <- fmt.Errorf("session %d write: %w", i, err)
-						return
-					}
-					got := make([]byte, len(msg))
-					if _, err := io.ReadFull(conn, got); err != nil {
-						errs <- fmt.Errorf("session %d read: %w", i, err)
-						return
-					}
-					if !bytes.Equal(got, msg) {
-						errs <- fmt.Errorf("session %d: echo mismatch", i)
-					}
-				}(i)
-			}
-			wg.Wait()
-			close(errs)
-			for err := range errs {
-				t.Error(err)
-			}
-			if got := d.dials.Load(); got != 1 {
-				t.Fatalf("%d sessions in %s with max-connections=1 made %d dials, want 1", sessions, mode, got)
-			}
-		})
-	}
 }
