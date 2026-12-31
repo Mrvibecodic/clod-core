@@ -12,19 +12,20 @@ import (
 	"github.com/metacubex/randv2"
 )
 
-// The Chrome version generator will suffer from deviation of a normal distribution.
+// twoWeekVersion — версия браузера, который с версии first, вышедшей released,
+// обновляется раз в две недели. 16 дней на версию и неделя на раздачу с запасом
+// на паузы: ещё не вышедшую версию назвать нельзя. late от 0 до 1 — насколько
+// пользователь тянет с обновлением, до шести недель.
+func twoWeekVersion(first int, released, now time.Time, late float64) int {
+	days := int(now.Sub(released).Hours()/24) - 7 - int(late*late*42)
+	if days < 0 {
+		return first
+	}
+	return first + days/16
+}
 
 func ChromeVersion() int {
-	// Start from Chrome 144, released on 2026.1.13.
-	var startVersion int = 144
-	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeCurrent int64 = time.Now().Unix() / 86400
-	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*105))
-	var version int = startVersion + (timeDiff / 35) // It's 31.15 currently.
-	if version < startVersion {
-		return startVersion
-	}
-	return version
+	return twoWeekVersion(153, time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.Now(), randv2.Float64())
 }
 
 var safariMinorMap [25]int = [25]int{0, 0, 0, 1, 1,
@@ -42,11 +43,7 @@ func CurlVersion() string {
 	return "8." + strconv.Itoa(minorValue) + ".0"
 }
 func FirefoxVersion() int {
-	// Firefox 128 ESR was released on 09/07/2023.
-	var timeCurrent int64 = time.Now().Unix() / 86400
-	var timeStart int64 = time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeDiff = timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(randv2.Float64(), 2)*50))
-	return int(timeDiff/30) + 128
+	return twoWeekVersion(155, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Now(), randv2.Float64())
 }
 func SafariVersion() string {
 	var anchoredTime time.Time = time.Now()
