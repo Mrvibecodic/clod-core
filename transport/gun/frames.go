@@ -22,6 +22,10 @@ const (
 	framePing         = 0x6
 	frameWindowUpdate = 0x8
 
+	settingMaxFrameSize = 0x5
+	settingLen          = 6
+	gunFrameSize        = 16384
+
 	flagEndStream  = 0x1
 	flagEndHeaders = 0x4
 	flagPadded     = 0x8
@@ -36,7 +40,8 @@ const (
 	gunPatience      = 5 * time.Minute
 
 	// Серверы на gRPC-Go рвут соединение за три PING чаще раза в 5 минут, но
-	// забывают о них, отправив заголовки или данные.
+	// забывают о них, отправив заголовки или данные. Другие серверы PING не
+	// считают, их видно по кадрам больше gunFrameSize в SETTINGS.
 	pingAgain   = 6 * time.Minute
 	silenceStep = 5 * time.Second
 
@@ -123,7 +128,9 @@ type frameConn struct {
 	watched  atomic.Bool
 	closed   atomic.Bool
 
-	strict   bool
+	strict   atomic.Bool // сервер может оборвать соединение за частые PING
+	first    []byte      // начало ответа, пока не пришли SETTINGS целиком
+	greeted  bool
 	answered atomic.Bool
 	pingedAt time.Time
 	inSkip   int
@@ -132,7 +139,8 @@ type frameConn struct {
 }
 
 // newFrameConn — для gRPC. Про onSilent см. NewWindowConn, только начатые запросы
-// ждут ответа gunPatience, а без ответа сервера PING повторяется не раньше pingAgain.
+// ждут ответа gunPatience, а если сервер считает PING, без его ответа они
+// повторяются не раньше pingAgain.
 func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 	c := &frameConn{
 		Conn:    conn,
@@ -145,8 +153,8 @@ func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 
 		onSilent: onSilent,
 		patience: gunPatience,
-		strict:   true,
 	}
+	c.strict.Store(true)
 	c.lastRead.Store(time.Now().UnixNano())
 	return c
 }
@@ -191,11 +199,33 @@ func (c *frameConn) Read(b []byte) (int, error) {
 	if n > 0 && c.onSilent != nil {
 		c.lastRead.Store(time.Now().UnixNano())
 		c.pinging.Store(false)
-		if c.strict {
+		if c.strict.Load() {
+			c.greet(b[:n])
 			c.received(b[:n])
 		}
 	}
 	return n, err
+}
+
+// greet узнаёт по SETTINGS, считает ли сервер PING.
+func (c *frameConn) greet(b []byte) {
+	if c.greeted {
+		return
+	}
+	c.first = append(c.first, b...)
+	if len(c.first) < frameHeaderLen {
+		return
+	}
+	end := frameHeaderLen + int(c.first[0])<<16 + int(c.first[1])<<8 + int(c.first[2])
+	if len(c.first) < end {
+		return
+	}
+	for s := c.first[frameHeaderLen:end]; len(s) >= settingLen; s = s[settingLen:] {
+		if binary.BigEndian.Uint16(s) == settingMaxFrameSize && binary.BigEndian.Uint32(s[2:]) > gunFrameSize {
+			c.strict.Store(false)
+		}
+	}
+	c.first, c.greeted = nil, true
 }
 
 // received замечает HEADERS и DATA сервера.
@@ -304,7 +334,7 @@ func (c *frameConn) quiet() bool {
 	if c.onSilent == nil || c.pinging.Load() || c.quietFor() <= quietBeforePing {
 		return false
 	}
-	return !c.strict || c.answered.Load() || c.pingedAt.IsZero() || time.Since(c.pingedAt) >= pingAgain
+	return !c.strict.Load() || c.answered.Load() || c.pingedAt.IsZero() || time.Since(c.pingedAt) >= pingAgain
 }
 
 func (c *frameConn) ping() error {
