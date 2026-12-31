@@ -3,6 +3,7 @@ package gun
 import (
 	"encoding/binary"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,12 @@ const (
 	// считают, их видно по кадрам больше gunFrameSize в SETTINGS.
 	pingAgain   = 6 * time.Minute
 	silenceStep = 5 * time.Second
+
+	// Firefox шлёт PING по таймеру. Раньше — только если сервер firefoxPatience
+	// не отвечает на запрос.
+	firefoxPing     = 58 * time.Second
+	firefoxIdle     = 170 * time.Second // столько он держит соединение без запросов
+	firefoxPatience = 5 * time.Second
 
 	minFirstPadding   = 190
 	minHeadersPadding = 40
@@ -131,6 +138,10 @@ type frameConn struct {
 	strict   atomic.Bool // сервер может оборвать соединение за частые PING
 	first    []byte      // начало ответа, пока не пришли SETTINGS целиком
 	greeted  bool
+	timer    bool // PING по таймеру, как у Firefox
+	askedAt  int64
+	checking bool
+	mu       sync.Mutex // запись и PING по таймеру
 	answered atomic.Bool
 	pingedAt time.Time
 	inSkip   int
@@ -140,7 +151,8 @@ type frameConn struct {
 
 // newFrameConn — для gRPC. Про onSilent см. NewWindowConn, только начатые запросы
 // ждут ответа gunPatience, а если сервер считает PING, без его ответа они
-// повторяются не раньше pingAgain.
+// повторяются не раньше pingAgain. Если не считает, с отпечатком Firefox PING
+// идёт по таймеру, а не с запросом.
 func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 	c := &frameConn{
 		Conn:    conn,
@@ -153,6 +165,7 @@ func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 
 		onSilent: onSilent,
 		patience: gunPatience,
+		timer:    browser == tlsC.Firefox,
 	}
 	c.strict.Store(true)
 	c.lastRead.Store(time.Now().UnixNano())
@@ -223,6 +236,9 @@ func (c *frameConn) greet(b []byte) {
 	for s := c.first[frameHeaderLen:end]; len(s) >= settingLen; s = s[settingLen:] {
 		if binary.BigEndian.Uint16(s) == settingMaxFrameSize && binary.BigEndian.Uint32(s[2:]) > gunFrameSize {
 			c.strict.Store(false)
+			if c.timer {
+				time.AfterFunc(firefoxPing, c.pingOnTime)
+			}
 		}
 	}
 	c.first, c.greeted = nil, true
@@ -264,6 +280,8 @@ func (c *frameConn) Write(b []byte) (int, error) {
 		defer c.writing.Store(false)
 		c.watch()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	total := len(b)
 	if c.padding == 0 && c.skip >= total {
 		n, err := c.Conn.Write(b)
@@ -331,10 +349,57 @@ func (c *frameConn) pingAsked() error {
 
 // quiet — пора ли проверить соединение.
 func (c *frameConn) quiet() bool {
-	if c.onSilent == nil || c.pinging.Load() || c.quietFor() <= quietBeforePing {
+	if c.onSilent == nil || c.onTimer() || c.pinging.Load() || c.quietFor() <= quietBeforePing {
 		return false
 	}
 	return !c.strict.Load() || c.answered.Load() || c.pingedAt.IsZero() || time.Since(c.pingedAt) >= pingAgain
+}
+
+func (c *frameConn) onTimer() bool { return c.timer && !c.strict.Load() }
+
+func (c *frameConn) pingOnTime() {
+	next := firefoxPing - c.quietFor()
+	if next <= 0 || next > firefoxPing {
+		c.mu.Lock()
+		c.pingNow()
+		c.mu.Unlock()
+		next = firefoxPing
+	}
+	if !c.closed.Load() {
+		time.AfterFunc(next, c.pingOnTime)
+	}
+}
+
+// ask ждёт ответа на запрос: по таймеру замолчавшее соединение нашлось бы
+// минутой позже.
+func (c *frameConn) ask() {
+	c.askedAt = time.Now().UnixNano()
+	if c.onTimer() && !c.checking {
+		c.checkLater()
+	}
+}
+
+func (c *frameConn) checkLater() {
+	c.checking = true
+	asked := c.askedAt
+	time.AfterFunc(firefoxPatience, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.checking = false
+		if read := c.lastRead.Load(); read < asked {
+			c.pingNow()
+		} else if read < c.askedAt {
+			c.checkLater()
+		}
+	})
+}
+
+func (c *frameConn) pingNow() {
+	if !c.closed.Load() && !c.pinging.Load() && c.skip == 0 && c.filled == 0 {
+		c.pinging.Store(true) // до watch: без ожидания он кончается
+		c.watch()
+		_ = c.ping()
+	}
 }
 
 func (c *frameConn) ping() error {
@@ -412,6 +477,9 @@ func (c *frameConn) frame() error {
 		delete(c.held, stream)
 		delete(c.short, stream)
 	case frameData:
+		if length > 0 {
+			c.ask()
+		}
 		if length > 0 && c.quiet() {
 			if err := c.flush(); err != nil {
 				return err
@@ -424,6 +492,7 @@ func (c *frameConn) frame() error {
 			c.data(stream, length)
 		}
 	case frameHeaders:
+		c.ask()
 		c.asked = c.onSilent != nil && c.head[4]&flagEndHeaders != 0
 		if !c.plain && c.head[4]&flagPadded == 0 && length <= maxPaddedHeaders {
 			least := minHeadersPadding
