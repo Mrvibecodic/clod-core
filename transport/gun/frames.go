@@ -33,7 +33,12 @@ const (
 	quietBeforePing  = 10 * time.Second
 	silentTimeout    = 15 * time.Second
 	quietBeforeClose = 60 * time.Second
-	silenceStep      = 5 * time.Second
+	gunPatience      = 5 * time.Minute
+
+	// Серверы на gRPC-Go рвут соединение за три PING чаще раза в 5 минут, но
+	// забывают о них, отправив заголовки или данные.
+	pingAgain   = 6 * time.Minute
+	silenceStep = 5 * time.Second
 
 	minFirstPadding   = 190
 	minHeadersPadding = 40
@@ -99,6 +104,7 @@ type frameConn struct {
 	pad     bool
 
 	onSilent func()
+	patience time.Duration
 	asked    bool
 	pingID   uint64
 	lastRead atomic.Int64
@@ -106,17 +112,32 @@ type frameConn struct {
 	writing  atomic.Bool
 	watched  atomic.Bool
 	closed   atomic.Bool
+
+	strict   bool
+	answered atomic.Bool
+	pingedAt time.Time
+	inSkip   int
+	inHead   [frameHeaderLen]byte
+	inFilled int
 }
 
-func newFrameConn(conn net.Conn, browser string) *frameConn {
-	return &frameConn{
+// newFrameConn — для gRPC. Про onSilent см. NewWindowConn, только начатые запросы
+// ждут ответа gunPatience, а без ответа сервера PING повторяется не раньше pingAgain.
+func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
+	c := &frameConn{
 		Conn:    conn,
 		skip:    clientPrefaceLen,
 		steps:   stepsOf(browser),
 		held:    make(map[uint32]heldWindow),
 		records: tlsC.NewRecordWriter(conn),
 		short:   make(map[uint32]int),
+
+		onSilent: onSilent,
+		patience: gunPatience,
+		strict:   true,
 	}
+	c.lastRead.Store(time.Now().UnixNano())
+	return c
 }
 
 // NewWindowConn копит WINDOW_UPDATE, как браузер, а при заданном окне отдаёт их
@@ -159,8 +180,36 @@ func (c *frameConn) Read(b []byte) (int, error) {
 	if n > 0 && c.onSilent != nil {
 		c.lastRead.Store(time.Now().UnixNano())
 		c.pinging.Store(false)
+		if c.strict {
+			c.received(b[:n])
+		}
 	}
 	return n, err
+}
+
+// received замечает HEADERS и DATA сервера.
+func (c *frameConn) received(b []byte) {
+	for len(b) > 0 {
+		if c.inSkip > 0 {
+			n := c.inSkip
+			if n > len(b) {
+				n = len(b)
+			}
+			c.inSkip -= n
+			b = b[n:]
+			continue
+		}
+		n := copy(c.inHead[c.inFilled:], b)
+		c.inFilled += n
+		b = b[n:]
+		if c.inFilled == frameHeaderLen {
+			if c.inHead[3] == frameData || c.inHead[3] == frameHeaders {
+				c.answered.Store(true)
+			}
+			c.inSkip = int(c.inHead[0])<<16 | int(c.inHead[1])<<8 | int(c.inHead[2])
+			c.inFilled = 0
+		}
+	}
 }
 
 func (c *frameConn) Close() error {
@@ -239,12 +288,18 @@ func (c *frameConn) pingAsked() error {
 	return c.ping()
 }
 
+// quiet — пора ли проверить соединение.
 func (c *frameConn) quiet() bool {
-	return c.onSilent != nil && !c.pinging.Load() && c.quietFor() > quietBeforePing
+	if c.onSilent == nil || c.pinging.Load() || c.quietFor() <= quietBeforePing {
+		return false
+	}
+	return !c.strict || c.answered.Load() || c.pingedAt.IsZero() || time.Since(c.pingedAt) >= pingAgain
 }
 
 func (c *frameConn) ping() error {
 	c.pinging.Store(true)
+	c.answered.Store(false)
+	c.pingedAt = time.Now()
 	c.pingID++
 	frame := append(make([]byte, 0, frameHeaderLen+8), 0, 0, 8, framePing, 0, 0, 0, 0, 0)
 	_, err := c.Conn.Write(binary.BigEndian.AppendUint64(frame, c.pingID))
@@ -280,7 +335,7 @@ func (c *frameConn) watch() {
 			last, waited = read, 0
 		}
 		if waited > silentTimeout {
-			if c.quietFor() >= quietBeforeClose {
+			if c.quietFor() >= quietBeforeClose && waited >= c.patience {
 				_ = c.Close()
 				return
 			}
@@ -316,9 +371,6 @@ func (c *frameConn) frame() error {
 		delete(c.held, stream)
 		delete(c.short, stream)
 	case frameData:
-		if !c.plain {
-			c.data(stream, length)
-		}
 		if length > 0 && c.quiet() {
 			if err := c.flush(); err != nil {
 				return err
@@ -326,6 +378,9 @@ func (c *frameConn) frame() error {
 			if err := c.ping(); err != nil {
 				return err
 			}
+		}
+		if !c.plain {
+			c.data(stream, length)
 		}
 	case frameHeaders:
 		c.asked = c.onSilent != nil && c.head[4]&flagEndHeaders != 0

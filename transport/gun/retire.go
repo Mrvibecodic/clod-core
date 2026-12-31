@@ -25,6 +25,23 @@ func (c *Client) Retire() bool {
 	return true
 }
 
+// leave sets aside only stuck, and only if new streams still open over it.
+func (c *Client) leave(stuck *Transport) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	busy := 0
+	if stuck.count.Load() > 0 {
+		busy = 1
+	}
+	for i, t := range c.transports {
+		if t == stuck && !c.aside.Full(busy) {
+			c.transports = append(append([]*Transport(nil), c.transports[:i]...), c.transports[i+1:]...)
+			c.aside.Add(true, (*Transport).closeAfterIdle, stuck)
+			return
+		}
+	}
+}
+
 // Move has the next streams open over new connections, the device having left
 // the way the ones of now go. Those work and their streams go on.
 func (c *Client) Move() {
