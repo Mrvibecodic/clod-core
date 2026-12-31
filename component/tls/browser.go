@@ -6,6 +6,7 @@ import (
 
 const (
 	Chrome  = "chrome"
+	Edge    = "edge" // отличается от Chrome только заголовками
 	Firefox = "firefox"
 	Safari  = "safari"
 )
@@ -16,6 +17,8 @@ func BrowserOf(clientFingerprint string) string {
 		switch id.Client {
 		case utls.HelloFirefox_Auto.Client:
 			return Firefox
+		case utls.HelloEdge_Auto.Client:
+			return Edge
 		case utls.HelloSafari_Auto.Client, utls.HelloIOS_Auto.Client:
 			return Safari
 		}
