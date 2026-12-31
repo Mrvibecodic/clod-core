@@ -5,6 +5,7 @@
 package xhttp
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -18,11 +19,29 @@ import (
 	"golang.org/x/net/http2"
 )
 
-// quietConn по команде перестаёт доставлять данные в обе стороны.
+// quietConn по команде перестаёт доставлять данные в обе стороны. Запись, как и
+// в настоящем соединении, при этом удаётся: данные ждут в буфере.
 type quietConn struct {
 	net.Conn
-	quiet  atomic.Bool
-	closed atomic.Bool
+	quiet, closed atomic.Bool
+	sent          chan []byte
+	done          chan struct{}
+}
+
+func newQuietConn(conn net.Conn) *quietConn {
+	c := &quietConn{Conn: conn, sent: make(chan []byte, 1000), done: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case b := <-c.sent:
+				c.wait()
+				_, _ = conn.Write(b)
+			case <-c.done:
+				return
+			}
+		}
+	}()
+	return c
 }
 
 func (c *quietConn) wait() {
@@ -38,100 +57,109 @@ func (c *quietConn) Read(b []byte) (int, error) {
 }
 
 func (c *quietConn) Write(b []byte) (int, error) {
-	c.wait()
-	return c.Conn.Write(b)
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	c.sent <- bytes.Clone(b)
+	return len(b), nil
 }
 
 func (c *quietConn) Close() error {
-	c.closed.Store(true)
+	if !c.closed.Swap(true) {
+		close(c.done)
+	}
 	return c.Conn.Close()
 }
 
 func TestNewSessionsLeaveASilentConnection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var conns []*quietConn
-		var client *Client
-		client, err := NewClient(&Config{Host: "example.com", Path: "/", Mode: "stream-one", ReuseConfig: &ReuseConfig{MaxConnections: "1"}}, func() (transport http.RoundTripper) {
-			transport = NewTransport(func(context.Context) (net.Conn, error) {
-				near, far := net.Pipe()
-				go new(http2.Server).ServeConn(far, &http2.ServeConnOpts{Handler: stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	synctest.Test(t, func(t *testing.T) { // один на всех: у сервера http2 общий запас каналов
+		for _, browser := range []string{"chrome", "firefox"} {
+			t.Log(browser)
+			leaveASilentConnection(t, browser)
+		}
+	})
+}
+
+func leaveASilentConnection(t *testing.T, browser string) {
+	defer time.Sleep(time.Second) // часы synctest идут, только пока идёт тест
+	var conns []*quietConn
+	var client *Client
+	client, err := NewClient(&Config{Host: "example.com", Path: "/", Mode: "stream-one", ReuseConfig: &ReuseConfig{MaxConnections: "1"}}, func() (transport http.RoundTripper) {
+		transport = NewTransport(func(context.Context) (net.Conn, error) {
+			near, far := net.Pipe()
+			go new(http2.Server).ServeConn(far, &http2.ServeConnOpts{Handler: stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				w.(stdhttp.Flusher).Flush()
+				b := make([]byte, 64)
+				for {
+					n, err := r.Body.Read(b)
+					w.Write(b[:n])
 					w.(stdhttp.Flusher).Flush()
-					b := make([]byte, 64)
-					for {
-						n, err := r.Body.Read(b)
-						w.Write(b[:n])
-						w.(stdhttp.Flusher).Flush()
-						if err != nil {
-							return
-						}
+					if err != nil {
+						return
 					}
-				})})
-				conn := &quietConn{Conn: near}
-				conns = append(conns, conn)
-				return conn, nil
-			}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"h2"}, 0, 0, "chrome", func() { client.Leave(transport) })
-			return transport
-		}, nil, true)
+				}
+			})})
+			conn := newQuietConn(near)
+			conns = append(conns, conn)
+			return conn, nil
+		}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"h2"}, 0, 0, browser, func() { client.Leave(transport) })
+		return transport
+	}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	open := func() net.Conn {
+		conn, err := client.Dial(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer client.Close()
-		open := func() net.Conn {
-			conn, err := client.Dial(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			return conn
+		return conn
+	}
+	echo := func(conn net.Conn) {
+		t.Helper()
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
 		}
-		echo := func(conn net.Conn) {
-			t.Helper()
-			if _, err := conn.Write([]byte("ping")); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
-				t.Fatal(err)
-			}
+		if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+			t.Fatal(err)
 		}
+	}
 
-		first := open()
-		defer first.Close()
-		echo(first)
-		// Закрытие ждёт замок, а под ним часы synctest стоят: сперва отпустить запись.
-		release := func() { conns[0].quiet.Store(false); time.Sleep(time.Second) }
-		conns[0].quiet.Store(true)
-		time.Sleep(11 * time.Second)
-		stuck := open()
-		defer stuck.Close()
-		defer release()
-		go stuck.Write([]byte("ping"))
-		time.Sleep(25 * time.Second)
+	first := open()
+	defer first.Close()
+	echo(first)
+	release := func() { conns[0].quiet.Store(false); time.Sleep(time.Second) }
+	conns[0].quiet.Store(true)
+	time.Sleep(11 * time.Second)
+	stuck := open()
+	defer stuck.Close()
+	go stuck.Write([]byte("ping"))
+	time.Sleep(30 * time.Second)
 
-		fresh := open()
-		defer fresh.Close()
-		defer release()
-		echo(fresh)
-		if len(conns) != 2 {
-			t.Fatalf("got %d connections", len(conns))
-		}
-		release()
-		echo(first)
-		if conns[0].closed.Load() {
-			t.Fatal("the started session was cut")
-		}
+	fresh := open()
+	defer fresh.Close()
+	echo(fresh)
+	if len(conns) != 2 {
+		t.Fatalf("got %d connections", len(conns))
+	}
+	release()
+	echo(first)
+	if conns[0].closed.Load() {
+		t.Fatal("the started session was cut")
+	}
 
-		// Замолкает уже отставленное: новое соединение остаётся в работе.
-		conns[0].quiet.Store(true)
-		time.Sleep(11 * time.Second)
-		go first.Write([]byte("ping"))
-		time.Sleep(25 * time.Second)
-		last := open()
-		defer last.Close()
-		defer release()
-		echo(last)
-		if len(conns) != 2 {
-			t.Fatalf("left a connection that works: got %d connections", len(conns))
-		}
-	})
+	// Замолкает уже отставленное: новое соединение остаётся в работе.
+	conns[0].quiet.Store(true)
+	time.Sleep(11 * time.Second)
+	go first.Write([]byte("ping"))
+	time.Sleep(30 * time.Second)
+	last := open()
+	defer last.Close()
+	echo(last)
+	if len(conns) != 2 {
+		t.Fatalf("left a connection that works: got %d connections", len(conns))
+	}
 }
 
 func TestPingsByTimerDoNotMoveSessions(t *testing.T) {

@@ -35,10 +35,7 @@ const ConnIdleTimeout = 300 * time.Second
 // QuicgoH3KeepAlivePeriod consistent with quic-go
 const QuicgoH3KeepAlivePeriod = 10 * time.Second
 
-const (
-	FirefoxH2KeepAlivePeriod = 58 * time.Second
-	SafariH2KeepAlivePeriod  = 45 * time.Second
-)
+const SafariH2KeepAlivePeriod = 45 * time.Second
 
 type DialRawFunc func(ctx context.Context) (net.Conn, error)
 type WrapTLSFunc func(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error)
@@ -163,16 +160,15 @@ func (c *PacketUpWriter) Close() error {
 	return nil
 }
 
-// pingPolicy: Firefox и Safari шлют PING по таймеру, Chrome — только вместе с
-// запросом. Заданный период — всегда таймер, отрицательный — без проверки.
-func pingPolicy(period time.Duration, browser string) (timer time.Duration, onRequest bool) {
+// pingPolicy: Safari шлёт PING по таймеру, а Chrome и Firefox проверяет само
+// соединение (gun.NewWindowConn). Заданный период — всегда таймер,
+// отрицательный — без проверки.
+func pingPolicy(period time.Duration, browser string) (timer time.Duration, byConn bool) {
 	switch {
 	case period < 0:
 		return 0, false
 	case period > 0:
 		return period, false
-	case browser == tlsC.Firefox:
-		return FirefoxH2KeepAlivePeriod, false
 	case browser == tlsC.Safari:
 		return SafariH2KeepAlivePeriod, false
 	}
@@ -221,8 +217,8 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			ForceAttemptHTTP2: false, // only http/1.1
 		}
 	}
-	keepAlivePeriod, onRequest := pingPolicy(keepAlivePeriod, browser)
-	if !onRequest {
+	keepAlivePeriod, byConn := pingPolicy(keepAlivePeriod, browser)
+	if !byConn {
 		onSilent = nil
 	}
 	h2ReceiveWindow := h2MaxReceiveBufferPerStream

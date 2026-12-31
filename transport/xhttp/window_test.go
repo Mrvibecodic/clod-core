@@ -100,22 +100,22 @@ func TestHeadersOf(t *testing.T) {
 
 func TestPingPolicy(t *testing.T) {
 	for _, tc := range []struct {
-		period    time.Duration
-		browser   string
-		timer     time.Duration
-		onRequest bool
+		period  time.Duration
+		browser string
+		timer   time.Duration
+		byConn  bool
 	}{
 		{0, "chrome", 0, true},
 		{0, "edge", 0, true},
-		{0, "firefox", 58 * time.Second, false},
+		{0, "firefox", 0, true},
 		{0, "safari", 45 * time.Second, false},
 		{16 * time.Second, "chrome", 16 * time.Second, false},
 		{16 * time.Second, "firefox", 16 * time.Second, false},
 		{-1, "chrome", 0, false},
 		{-1, "firefox", 0, false},
 	} {
-		if timer, onRequest := pingPolicy(tc.period, tc.browser); timer != tc.timer || onRequest != tc.onRequest {
-			t.Errorf("%v %s: got %v, %v", tc.period, tc.browser, timer, onRequest)
+		if timer, byConn := pingPolicy(tc.period, tc.browser); timer != tc.timer || byConn != tc.byConn {
+			t.Errorf("%v %s: got %v, %v", tc.period, tc.browser, timer, byConn)
 		}
 	}
 }
