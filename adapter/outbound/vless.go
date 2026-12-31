@@ -677,13 +677,13 @@ func NewVless(option VlessOption) (*Vless, error) {
 			hKeepAlivePeriod = time.Duration(option.XHTTPOpts.ReuseSettings.HKeepAlivePeriod) * time.Second
 		}
 
-		browser := tlsC.BrowserOf(option.ClientFingerprint)
+		browser := xhttpBrowser(option.ClientFingerprint, option.ALPN)
 
 		cfg := &xhttp.Config{
 			Host:                 requestHost,
 			Path:                 v.option.XHTTPOpts.Path,
 			Mode:                 v.option.XHTTPOpts.Mode,
-			Headers:              v.option.XHTTPOpts.Headers,
+			Headers:              xhttp.HeadersOf(browser, v.option.XHTTPOpts.Headers),
 			NoGRPCHeader:         v.option.XHTTPOpts.NoGRPCHeader,
 			XPaddingBytes:        v.option.XHTTPOpts.XPaddingBytes,
 			XPaddingObfsMode:     v.option.XHTTPOpts.XPaddingObfsMode,
@@ -860,8 +860,8 @@ func NewVless(option VlessOption) (*Vless, error) {
 			downloadCfg := *cfg // make a copy
 			downloadCfg.Host = downloadHost
 			downloadCfg.Path = lo.FromPtrOr(ds.Path, v.option.XHTTPOpts.Path)
-			downloadBrowser := tlsC.BrowserOf(downloadClientFingerprint)
-			downloadCfg.Headers = lo.FromPtrOr(ds.Headers, v.option.XHTTPOpts.Headers)
+			downloadBrowser := xhttpBrowser(downloadClientFingerprint, downloadALPN)
+			downloadCfg.Headers = xhttp.HeadersOf(downloadBrowser, lo.FromPtrOr(ds.Headers, v.option.XHTTPOpts.Headers))
 
 			if ds.ReuseSettings != nil {
 				downloadCfg.ReuseConfig = &xhttp.ReuseConfig{
@@ -969,4 +969,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 	}
 
 	return v, nil
+}
+
+// xhttpBrowser: client-fingerprint does not apply to QUIC, so h3 keeps the default headers.
+func xhttpBrowser(clientFingerprint string, alpn []string) string {
+	if len(alpn) == 1 && alpn[0] == "h3" {
+		return tlsC.Chrome
+	}
+	return tlsC.BrowserOf(clientFingerprint)
 }

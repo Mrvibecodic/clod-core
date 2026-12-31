@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	tlsC "github.com/metacubex/mihomo/component/tls"
+
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
 )
@@ -250,4 +252,20 @@ func TryDefaultHeadersWith(header http.Header, variant string) {
 			applyMasqueradedHeaders(header, "golang", variant)
 		}
 	}
+}
+
+// HeadersOf добавляет User-Agent браузера, чей у узла отпечаток: по нему
+// TryDefaultHeadersWith подбирает остальные заголовки. Заданный User-Agent остаётся.
+func HeadersOf(browser string, headers map[string]string) map[string]string {
+	if browser == tlsC.Chrome {
+		return headers
+	}
+	merged := map[string]string{"User-Agent": browser}
+	for k, v := range headers {
+		if strings.EqualFold(k, "User-Agent") {
+			return headers
+		}
+		merged[k] = v
+	}
+	return merged
 }
