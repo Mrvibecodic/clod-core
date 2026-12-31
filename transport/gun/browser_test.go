@@ -3,6 +3,7 @@
 package gun
 
 import (
+	"context"
 	"io"
 	"maps"
 	"net"
@@ -439,6 +440,159 @@ func TestPingsAreFreeUnlessTheServerCountsThem(t *testing.T) {
 			if pings != want {
 				t.Fatalf("frames of %d: %d pings in 10 minutes, want %d", frameSize, pings, want)
 			}
+		})
+	}
+}
+
+func firefoxConn(t *testing.T) (conn *frameConn, raw *serverSays, f *http2.Framer, silent *atomic.Int32) {
+	silent = new(atomic.Int32)
+	raw = &serverSays{b: opening(t, 1<<20)}
+	conn = newFrameConn(raw, tlsC.Firefox, func() { silent.Add(1) })
+	t.Cleanup(func() { conn.Close() })
+	conn.Write([]byte(http2.ClientPreface))
+	conn.Read(make([]byte, 100))
+	return conn, raw, http2.NewFramer(conn, nil), silent
+}
+
+// pingsOf считает PING: по таймеру их пишет другая горутина.
+func pingsOf(conn *frameConn, raw *serverSays) (n int) {
+	synctest.Wait()
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	for _, frame := range raw.take() {
+		if frame == http2.FramePing {
+			n++
+		}
+	}
+	return n
+}
+
+func answers(t *testing.T, conn net.Conn, raw *serverSays, write func(*http2.Framer)) {
+	raw.b = clientFrames(t, write)[clientPrefaceLen:]
+	conn.Read(make([]byte, 100))
+}
+
+func pong(f *http2.Framer) { f.WritePing(true, [8]byte{}) }
+
+func data(f *http2.Framer) { f.WriteData(1, false, []byte("answer")) }
+
+func TestFirefoxPingsOnTimeOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, raw, f, silent := firefoxConn(t)
+		pingsOf(conn, raw)
+		for range 10 {
+			time.Sleep(59 * time.Second)
+			if got := pingsOf(conn, raw); got != 1 {
+				t.Fatalf("%d pings in a minute of silence", got)
+			}
+			answers(t, conn, raw, pong)
+		}
+		for i := range uint32(10) {
+			time.Sleep(30 * time.Second)
+			headers(f, 2*i+1, true)
+			time.Sleep(time.Second)
+			answers(t, conn, raw, data)
+		}
+		if got := pingsOf(conn, raw); got != 0 || silent.Load() != 0 {
+			t.Fatalf("%d pings while the server answers, told of silence %d times", got, silent.Load())
+		}
+	})
+}
+
+func TestFirefoxLeavesASilentConnection(t *testing.T) {
+	for name, quiet := range map[string]func(*frameConn){
+		"working":     func(*frameConn) { time.Sleep(20 * time.Second) },
+		"after sleep": func(c *frameConn) { c.lastRead.Add(-int64(10 * time.Minute)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, _, f, silent := firefoxConn(t)
+				quiet(conn)
+				headers(f, 1, true)
+				time.Sleep(firefoxPatience + silentTimeout - time.Second)
+				synctest.Wait()
+				if silent.Load() != 0 {
+					t.Fatal("given up too early")
+				}
+				time.Sleep(2 * silenceStep)
+				synctest.Wait()
+				if silent.Load() == 0 {
+					t.Fatal("new requests still go over a silent connection")
+				}
+			})
+		})
+	}
+}
+
+// Сервер жив, но на запрос отвечает долго.
+func TestFirefoxWaitsForASlowAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, raw, f, silent := firefoxConn(t)
+		time.Sleep(time.Second)
+		headers(f, 3, true)
+		time.Sleep(firefoxPatience + time.Second)
+		answers(t, conn, raw, pong)
+		time.Sleep(50 * time.Second)
+		if got := pingsOf(conn, raw); got != 1 || silent.Load() != 0 {
+			t.Fatalf("%d pings, told of silence %d times", got, silent.Load())
+		}
+	})
+}
+
+// Ответ на первый запрос не отменяет проверку второго.
+func TestFirefoxChecksTheLastRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, raw, f, silent := firefoxConn(t)
+		time.Sleep(time.Second)
+		headers(f, 1, true)
+		time.Sleep(time.Second)
+		headers(f, 3, true)
+		answers(t, conn, raw, data)
+		time.Sleep(time.Second)
+		headers(f, 5, true)
+		time.Sleep(2*firefoxPatience + silentTimeout + silenceStep)
+		synctest.Wait()
+		if silent.Load() == 0 {
+			t.Fatal("new requests still go over a silent connection")
+		}
+	})
+}
+
+func TestIdleConnectionIsClosedAsInFirefox(t *testing.T) {
+	for browser, want := range map[string]bool{"chrome": false, "firefox": true} {
+		synctest.Test(t, func(t *testing.T) {
+			ln := make(pipeListener)
+			serveEcho(t, ln)
+			var raw *quietConn
+			client := NewClient(func() *Transport {
+				return NewTransport(func(context.Context, string, string) (net.Conn, error) {
+					near, far := net.Pipe()
+					ln <- far
+					raw = &quietConn{Conn: near}
+					return raw, nil
+				}, &vmess.TLSConfig{Host: "example.com", SkipCertVerify: true, ClientFingerprint: browser, NextProtos: []string{"h2"}}, &Config{Host: "example.com"})
+			}, 1, 0, 0)
+			defer client.Close()
+			open := func() net.Conn {
+				conn, err := client.Dial()
+				if err != nil {
+					t.Fatal(err)
+				}
+				echo(t, conn)
+				return conn
+			}
+			conn := open()
+			time.Sleep(time.Hour)
+			if raw.closed.Load() {
+				t.Fatalf("%s: cut a stream", browser)
+			}
+			echo(t, conn)
+			conn.Close()
+			time.Sleep(firefoxIdle + time.Second)
+			if got := raw.closed.Load(); got != want {
+				t.Fatalf("%s: closed %v, want %v", browser, got, want)
+			}
+			open().Close()
 		})
 	}
 }
