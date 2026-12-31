@@ -160,7 +160,7 @@ func (c *PacketUpWriter) Close() error {
 	return nil
 }
 
-func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int) http.RoundTripper {
+func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2MaxReceiveBufferPerStream int, browser string) http.RoundTripper {
 	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
 		if keepAlivePeriod == 0 {
 			keepAlivePeriod = QuicgoH3KeepAlivePeriod
@@ -208,6 +208,10 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 	if keepAlivePeriod < 0 {
 		keepAlivePeriod = 0
 	}
+	h2ReceiveWindow := h2MaxReceiveBufferPerStream
+	if h2ReceiveWindow == 0 {
+		h2ReceiveWindow = gun.DefaultWindow(browser)
+	}
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
 	// Note that this usage is only applicable to our own net/http fork.
@@ -233,12 +237,12 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				_ = raw.Close()
 				return nil, err
 			}
-			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream), nil
+			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream, browser), nil
 		},
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
-			MaxReceiveBufferPerStream: h2MaxReceiveBufferPerStream,
+			MaxReceiveBufferPerStream: h2ReceiveWindow,
 			SendPingTimeout:           keepAlivePeriod,
 		},
 	}
