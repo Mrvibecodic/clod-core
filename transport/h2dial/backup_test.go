@@ -1,4 +1,4 @@
-package xhttp
+package h2dial
 
 import (
 	"context"
@@ -19,52 +19,47 @@ import (
 	"github.com/miekg/dns"
 )
 
-// dialFactory — фабрика h2-транспортов XHTTP одного клиента со склейкой.
+// dialFactory — фабрика транспортов со склейкой.
 // target и delay решают за каждый dial по его номеру (с 1), куда он идёт и
 // сколько ждёт перед TCP, — так изображаются потерянный SYN и блокировка.
 // tlsDelay, если не nil, — сколько рукопожатие с этим номером (с 1) ждёт
 // после установленного TCP, — так изображается медленный ClientHello.
-func dialFactory(t *testing.T, d *dialCounter, target func(n int64) string, delay func(n int64) time.Duration, tlsDelay func(n int64) time.Duration) TransportMaker {
+func dialFactory(t *testing.T, d *dialCounter, target func(n int64) string, delay func(n int64) time.Duration, tlsDelay func(n int64) time.Duration) func() http.RoundTripper {
 	t.Helper()
 	var handshakes atomic.Int64
-	mk := CoalesceDials(func() http.RoundTripper {
-		return NewTransport(func(ctx context.Context) (net.Conn, error) {
-			n := d.dials.Add(1)
-			if wait := delay(n); wait > 0 {
+	mk := transportMaker(func(ctx context.Context) (net.Conn, error) {
+		n := d.dials.Add(1)
+		if wait := delay(n); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", target(n))
+		if err != nil {
+			return nil, err
+		}
+		return d.track(c), nil
+	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
+		if n := handshakes.Add(1); tlsDelay != nil {
+			if wait := tlsDelay(n); wait > 0 {
 				select {
 				case <-time.After(wait):
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
 			}
-			c, err := (&net.Dialer{}).DialContext(ctx, "tcp", target(n))
-			if err != nil {
-				return nil, err
-			}
-			return d.track(c), nil
-		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-			if n := handshakes.Add(1); tlsDelay != nil {
-				if wait := tlsDelay(n); wait > 0 {
-					select {
-					case <-time.After(wait):
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-				}
-			}
-			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-			if err := tc.HandshakeContext(ctx); err != nil {
-				return nil, err
-			}
-			return tc, nil
-		}, nil, nil, 0, 0, "", nil)
+		}
+		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		return tc, nil
 	})
 	return func() http.RoundTripper {
 		rt := mk()
-		if _, ok := rt.(*coalescingTransport); !ok {
-			t.Fatalf("h2 transport was not wrapped: %T", rt)
-		}
-		t.Cleanup(func() { rt.(*coalescingTransport).CloseIdleConnections() })
+		t.Cleanup(func() { rt.(*Transport).CloseIdleConnections() })
 		return rt
 	}
 }
@@ -230,7 +225,7 @@ func TestCoalesceDialsOneAttemptOnBlackhole(t *testing.T) {
 	if err := roundTrip(warm, context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	warm.(*coalescingTransport).CloseIdleConnections()
+	warm.(*Transport).CloseIdleConnections()
 	waitFor(t, "the warm-up connection to close", time.Second, func() bool { return d.open.Load() == 0 })
 	failed, _ := burst(mk(), 50, 2500*time.Millisecond)
 	if failed != 50 {
@@ -300,33 +295,31 @@ func TestCoalesceDialsSlowAliveHandshake(t *testing.T) {
 	addr := okServer(t)
 	for _, rtt := range []time.Duration{1250 * time.Millisecond, 2 * time.Second} {
 		var d dialCounter
-		mk := CoalesceDials(func() http.RoundTripper {
-			return NewTransport(func(ctx context.Context) (net.Conn, error) {
-				d.dials.Add(1)
-				select {
-				case <-time.After(rtt):
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-				c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-				if err != nil {
-					return nil, err
-				}
-				return newLagConn(d.track(c), rtt), nil
-			}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-				tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-				if err := tc.HandshakeContext(ctx); err != nil {
-					return nil, err
-				}
-				return tc, nil
-			}, nil, nil, 0, 0, "", nil)
+		mk := transportMaker(func(ctx context.Context) (net.Conn, error) {
+			d.dials.Add(1)
+			select {
+			case <-time.After(rtt):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return newLagConn(d.track(c), rtt), nil
+		}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
+			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+			if err := tc.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			return tc, nil
 		})
 		rt := mk()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		start := time.Now()
 		err := roundTrip(rt, ctx)
 		cancel()
-		rt.(*coalescingTransport).CloseIdleConnections()
+		rt.(*Transport).CloseIdleConnections()
 		if err != nil {
 			t.Fatalf("rtt %v: request over a slow live path failed after %v: %v", rtt, time.Since(start), err)
 		}
@@ -384,7 +377,7 @@ func setSpareIdle(t *testing.T, d time.Duration) {
 
 // slowTCPFactory — фабрика, у которой TCP ставится 300 мс, а запасной dial
 // начинается через 50: до TCP доходят оба, и оба проходят рукопожатие.
-func slowTCPFactory(t *testing.T, d *dialCounter, handler http.HandlerFunc, hellos *atomic.Int64) TransportMaker {
+func slowTCPFactory(t *testing.T, d *dialCounter, handler http.HandlerFunc, hellos *atomic.Int64) func() http.RoundTripper {
 	t.Helper()
 	setBackupAfter(t, 50*time.Millisecond)
 	addr := helloCounter(t, h2TestServer(t, 0, handler), 300*time.Millisecond, hellos)
@@ -458,8 +451,8 @@ func TestCoalesceDialsOneSpareForTransport(t *testing.T) {
 			t.Fatalf("round %d: %d conns open, want the working one and one idle", i, got)
 		}
 		// Рабочее соединение пропало, простаивающее остаётся.
-		rt.(*coalescingTransport).Transport.CloseIdleConnections()
-		rt.(*coalescingTransport).Transport.CloseHttp2Connections()
+		rt.(*Transport).Transport.CloseIdleConnections()
+		rt.(*Transport).Transport.CloseHttp2Connections()
 		waitFor(t, "the working conn to close", 3*time.Second, func() bool { return d.open.Load() == 1 })
 	}
 }
@@ -506,7 +499,7 @@ func spareAttempt(ctx context.Context) (*dialAttempt, context.Context) {
 	return a, context.WithValue(ctx, dialAttemptKey{}, a)
 }
 
-// spareDials — два dial'а попытки на net.Pipe, как XHTTP без TLS, при запасном
+// spareDials — два dial'а попытки на net.Pipe, без TLS, при запасном
 // через 50 мс: ведущий поднимает TCP на 300-й мс и возвращается на 500-й,
 // запасной возвращается на 150-й. peer — другой конец соединения ведущего.
 func spareDials(t *testing.T) (dial func(context.Context, string, string) (net.Conn, error), leader, backup *noteConn, peer net.Conn) {
@@ -517,17 +510,17 @@ func spareDials(t *testing.T) (dial func(context.Context, string, string) (net.C
 	dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		if n.Add(1) == 1 {
 			time.Sleep(300 * time.Millisecond)
-			c := DialTCPUp(ctx, leader)
+			c := TCPUp(ctx, leader)
 			time.Sleep(200 * time.Millisecond)
 			return c, nil
 		}
 		time.Sleep(100 * time.Millisecond)
-		return DialTCPUp(ctx, backup), nil
+		return TCPUp(ctx, backup), nil
 	}
 	return dial, leader, backup, peer
 }
 
-// XHTTP без TLS: оба dial'а попытки возвращаются удачно. Попытка отдаёт
+// Без TLS: оба dial'а попытки возвращаются удачно. Попытка отдаёт
 // соединение того, кто вернулся первым, а соединение другого не достаётся
 // net/http, не закрывается сразу и закрывается через coalescedSpareIdle.
 func TestCoalesceDialsSpareWithoutTLS(t *testing.T) {
@@ -773,7 +766,7 @@ func TestCoalesceDialsNoBackupWhileResolving(t *testing.T) {
 		found := dialer.Resolving(ctx)
 		time.Sleep(300 * time.Millisecond)
 		found()
-		return DialTCPUp(ctx, conn), nil
+		return TCPUp(ctx, conn), nil
 	}
 	a, ctx := spareAttempt(context.Background())
 	if _, err := dialWithBackup(ctx, a, dial, "tcp", "x"); err != nil {
@@ -798,7 +791,7 @@ func TestCoalesceDialsBackupAfterResolving(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		return DialTCPUp(ctx, backup), nil
+		return TCPUp(ctx, backup), nil
 	}
 	parent, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -855,21 +848,19 @@ func TestCoalesceDialsSlowLookupOneConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var d dialCounter
-	rt := CoalesceDials(func() http.RoundTripper {
-		return NewTransport(func(ctx context.Context) (net.Conn, error) {
-			d.dials.Add(1)
-			c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("slow.test", port), dialer.WithResolver(slowResolver{600 * time.Millisecond}))
-			if err != nil {
-				return nil, err
-			}
-			return d.track(c), nil
-		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-			if err := tc.HandshakeContext(ctx); err != nil {
-				return nil, err
-			}
-			return tc, nil
-		}, nil, nil, 0, 0, "", nil)
+	rt := transportMaker(func(ctx context.Context) (net.Conn, error) {
+		d.dials.Add(1)
+		c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("slow.test", port), dialer.WithResolver(slowResolver{600 * time.Millisecond}))
+		if err != nil {
+			return nil, err
+		}
+		return d.track(c), nil
+	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
+		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		return tc, nil
 	})()
 	t.Cleanup(func() { httputils.CloseTransport(rt) })
 	if failed, _ := burst(rt, 8, 5*time.Second); failed != 0 {

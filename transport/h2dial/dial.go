@@ -1,4 +1,4 @@
-package xhttp
+package h2dial
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"github.com/metacubex/http/httptrace"
 )
 
-// Склейка dial'ов HTTP/2-транспорта XHTTP.
+// Склейка dial'ов HTTP/2-транспорта.
 //
 // С переходом клиента на net/http.Transport (MetaCubeX/mihomo bb2f57b0) каждый
 // запрос, не нашедший готового соединения, начинает свой dial: для HTTP/1 так
@@ -111,7 +111,7 @@ var coalescedDialTimeout = 5 * time.Second
 // Chrome, отсчитывается заново.
 var coalescedBackupAfter = 250 * time.Millisecond
 
-var errCoalescedDialAbandoned = errors.New("xhttp: coalesced dial abandoned")
+var errCoalescedDialAbandoned = errors.New("h2dial: dial abandoned")
 
 type dialAttemptKey struct{}
 
@@ -150,12 +150,12 @@ func (a *dialAttempt) markUp() {
 	})
 }
 
-// DialTCPUp отмечает, что TCP dial'а с контекстом ctx установлен и дальше
+// TCPUp отмечает, что TCP dial'а с контекстом ctx установлен и дальше
 // идёт рукопожатие, и возвращает соединение, которое считает присланные
 // сервером байты. Его зовёт DialTLSContext h2-транспорта (NewTransport) между
 // dialRaw и wrapTLS: с этого момента запасной dial не начинается, а попытку не
 // обрывают, пока сервер что-то присылает. Вне склейки соединение не меняется.
-func DialTCPUp(ctx context.Context, conn net.Conn) net.Conn {
+func TCPUp(ctx context.Context, conn net.Conn) net.Conn {
 	a, ok := ctx.Value(dialAttemptKey{}).(*dialAttempt)
 	if !ok {
 		return conn
@@ -165,7 +165,7 @@ func DialTCPUp(ctx context.Context, conn net.Conn) net.Conn {
 }
 
 // countingConn считает байты, прочитанные из соединения, пока идёт попытка, и
-// отмечает первую запись в него. Соединение XHTTP живёт часами, поэтому после
+// отмечает первую запись в него. Соединение живёт часами, поэтому после
 // рукопожатия на чтение и запись остаётся одна проверка флага. Настоящий
 // сокет под ней виден через Upstream(): так его находят обёртки mihomo.
 type countingConn struct {
@@ -254,11 +254,12 @@ type leaderDial struct {
 	err     error
 	rtDonec chan struct{} // donec RoundTrip, ради которого dial начат
 	guard   *guardedDial
-	// Под coalescingTransport.mu.
+	// Под Transport.mu.
 	refs int // RoundTrip'ы, которые этот dial ждут
 }
 
-type coalescingTransport struct {
+// Transport — HTTP/2-транспорт, чьи dial'ы склеены.
+type Transport struct {
 	*http.Transport
 	mu      sync.Mutex
 	leaders map[string]*leaderDial // по адресу, как ключ пула net/http
@@ -269,51 +270,42 @@ type coalescingTransport struct {
 
 // CloseIdleConnections закрывает и соединения, которые простаивают вне пула
 // net/http (idleSpare): сам он их не видит.
-func (c *coalescingTransport) CloseIdleConnections() {
+func (c *Transport) CloseIdleConnections() {
 	c.slot.close()
 	c.Transport.CloseIdleConnections()
 }
 
-// CoalesceDials оборачивает фабрику так, что у её HTTP/2-транспортов dial'ы
-// склеены. Остальные проходят как есть: в HTTP/1.1 соединение на запрос
-// задумано, а http3.Transport склеивает dial'ы сам.
-func CoalesceDials(mk TransportMaker) TransportMaker {
-	if mk == nil {
-		return nil
-	}
-	return func() http.RoundTripper {
-		rt := mk()
-		t, ok := rt.(*http.Transport)
-		if !ok || t.DialTLSContext == nil || t.Protocols == nil || !t.Protocols.UnencryptedHTTP2() {
-			return rt
+// Coalesce склеивает dial'ы HTTP/2-транспорта t.
+func Coalesce(t *http.Transport) *Transport {
+	c := &Transport{Transport: t, stage: C.NewConnStage()}
+	dial := t.DialTLSContext
+	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := c.dial(ctx, dial, network, addr)
+		if err == nil {
+			c.stage.Ready()
 		}
-		c := &coalescingTransport{Transport: t, stage: C.NewConnStage()}
-		dial := t.DialTLSContext
-		t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := c.dial(ctx, dial, network, addr)
-			if err == nil {
-				c.stage.Ready()
-			}
-			return conn, err
-		}
-		return c
+		return conn, err
 	}
+	return c
 }
 
-func (c *coalescingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+// Stage — докуда дошло последнее соединение.
+func (c *Transport) Stage() *C.ConnStage { return c.stage }
+
+func (c *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt := &dialRoundTrip{donec: make(chan struct{})}
 	defer rt.finish()
 	ctx := context.WithValue(req.Context(), dialRoundTripKey{}, rt)
 	// WithClientTrace добавляет хуки к уже стоящему трейсу, а не заменяет его:
-	// GotConn клиента XHTTP по-прежнему вызывается.
+	// GotConn самого запроса по-прежнему вызывается.
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GetConn: func(string) { rt.getConn() },
 		GotConn: func(httptrace.GotConnInfo) { rt.gotConn() },
 	})
-	return c.Transport.RoundTrip(fitRecords(req.WithContext(ctx)))
+	return c.Transport.RoundTrip(req.WithContext(ctx))
 }
 
-func (c *coalescingTransport) dial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
+func (c *Transport) dial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
 	rt, _ := ctx.Value(dialRoundTripKey{}).(*dialRoundTrip)
 	gotConnc, retried, done := rt.startDial()
 	if done {
@@ -376,7 +368,7 @@ func stillWaiting(ctx context.Context, rt *dialRoundTrip, gotConnc chan struct{}
 // follow ждёт ведущего l. again — ведущий дозвонился, а соединение нашему
 // запросу так и не досталось, или ведущий оборван по сроку: пора
 // дозваниваться самим.
-func (c *coalescingTransport) follow(ctx context.Context, l *leaderDial, rt *dialRoundTrip, gotConnc chan struct{}, addr string) (conn net.Conn, err error, again bool) {
+func (c *Transport) follow(ctx context.Context, l *leaderDial, rt *dialRoundTrip, gotConnc chan struct{}, addr string) (conn net.Conn, err error, again bool) {
 	defer c.release(l, addr)
 	dialc, rtDonec := l.dialc, l.rtDonec
 	var retry <-chan time.Time
@@ -416,7 +408,7 @@ func (c *coalescingTransport) follow(ctx context.Context, l *leaderDial, rt *dia
 	}
 }
 
-func (c *coalescingTransport) lead(ctx context.Context, l *leaderDial, rt *dialRoundTrip, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
+func (c *Transport) lead(ctx context.Context, l *leaderDial, rt *dialRoundTrip, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
 	// Ведущий перестаёт ждать свой dial, когда вернулся его RoundTrip.
 	stop := make(chan struct{})
 	go func() {
@@ -678,7 +670,7 @@ func (l *leaderDial) succeeded() bool {
 }
 
 // unlead освобождает место ведущего, если его ещё занимает l.
-func (c *coalescingTransport) unlead(l *leaderDial, addr string) {
+func (c *Transport) unlead(l *leaderDial, addr string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.leaders[addr] == l {
@@ -692,7 +684,7 @@ func (c *coalescingTransport) unlead(l *leaderDial, addr string) {
 // освобождается, когда обрыв закончился, а не сразу: иначе следующий запрос
 // начал бы рукопожатие, пока прежнее ещё закрывается. Пришедший в этот миг
 // встаёт за обрываемым и дозванивается следом за ним.
-func (c *coalescingTransport) release(l *leaderDial, addr string) {
+func (c *Transport) release(l *leaderDial, addr string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if l.refs--; l.refs > 0 {

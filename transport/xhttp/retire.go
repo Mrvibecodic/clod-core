@@ -41,8 +41,8 @@ func (c *Client) Leave(transport http.RoundTripper) {
 	for _, m := range c.pools() {
 		for i, entry := range m.entries {
 			made := entry.transport
-			if coalescing, ok := made.(*coalescingTransport); ok {
-				made = coalescing.Transport
+			if h2, ok := made.(*h2Transport); ok {
+				made = h2.Transport.Transport
 			}
 			if made != transport {
 				continue

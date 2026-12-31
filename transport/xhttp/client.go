@@ -18,6 +18,7 @@ import (
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
+	"github.com/metacubex/mihomo/transport/h2dial"
 	"github.com/metacubex/mihomo/transport/tuic/common"
 
 	"github.com/metacubex/http"
@@ -241,13 +242,13 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			if err != nil {
 				return nil, err
 			}
-			raw = DialTCPUp(ctx, raw)
+			raw = h2dial.TCPUp(ctx, raw)
 			wrapped, err := wrapTLS(tlsC.WithRedial(ctx, "", func(ctx context.Context) (net.Conn, error) {
 				raw, err := dialRaw(ctx)
 				if err != nil {
 					return nil, err
 				}
-				return DialTCPUp(ctx, raw), nil
+				return h2dial.TCPUp(ctx, raw), nil
 			}), raw, true)
 			if err != nil {
 				_ = raw.Close()
@@ -390,8 +391,8 @@ func (c *Client) getTransport(ctx context.Context) (uploadTransport http.RoundTr
 		return
 	}
 	if rt, ok := uploadTransport.(*ReuseTransport); ok {
-		if t, ok := rt.entry.transport.(*coalescingTransport); ok {
-			C.NoteConn(ctx, t.stage)
+		if t, ok := rt.entry.transport.(*h2Transport); ok {
+			C.NoteConn(ctx, t.Stage())
 		}
 	}
 	return

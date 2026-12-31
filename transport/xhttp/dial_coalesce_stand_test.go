@@ -307,7 +307,6 @@ func TestCoalesceDialsStandWrappedDial(t *testing.T) {
 // и не оставляют их висеть; после снятия блокировки сессии сразу идут.
 func TestCoalesceDialsStandBlackhole(t *testing.T) {
 	leakCheck(t)
-	setDialTimeout(t, 2*time.Second)
 	relay := newStandRelay(t, standServer(t, "stream-one"))
 	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "2"}, nil)
 
@@ -382,7 +381,6 @@ func TestCoalesceDialsStandAborts(t *testing.T) {
 // и часть сессий, начатых ещё во время блокировки. Сокетов при этом единицы.
 func TestCoalesceDialsStandBlockDuringPage(t *testing.T) {
 	leakCheck(t)
-	setDialTimeout(t, 3*time.Second)
 	relay := newStandRelay(t, standServer(t, "stream-one"))
 	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "2"}, nil)
 	relay.blocked.Store(true)
