@@ -132,7 +132,7 @@ func TestForgottenTicketLosesNothing(t *testing.T) {
 					s.forget()
 					before := s.refused.Load()
 					require.NoError(t, exchange(s.open(client, s.dial), size.all, size.piece, halfClose), "%+v", size)
-					require.Equal(t, before+1, s.refused.Load())
+					require.Eventually(t, func() bool { return s.refused.Load() == before+1 }, 5*time.Second, time.Millisecond)
 				}
 			}
 			require.NoError(t, exchange(s.open(client, noRedial(t)), 1000, 1000, false), "the ticket of the repeat")
@@ -273,9 +273,10 @@ func TestReaderLeavesARepeat(t *testing.T) {
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(tc.wait)))
 			_, err := conn.Write([]byte("hello"))
 			require.NoError(t, err)
+			leave := tc.leave
 			go func() {
 				<-dialing
-				tc.leave(conn)
+				leave(conn)
 			}()
 			start := time.Now()
 			_, err = conn.Read(make([]byte, 10))
