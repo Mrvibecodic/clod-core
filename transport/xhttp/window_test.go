@@ -73,6 +73,24 @@ func TestH2ReceiveWindowSettings(t *testing.T) {
 	}
 }
 
+func TestHeadersOf(t *testing.T) {
+	own := map[string]string{"user-agent": "own", "X-Key": "1"}
+	if got := HeadersOf("firefox", own); len(got) != 2 || got["user-agent"] != "own" {
+		t.Fatalf("got %v", got)
+	}
+	set := map[string]string{"X-Key": "1"}
+	if got := HeadersOf("chrome", set); len(got) != 1 {
+		t.Fatalf("got %v", got)
+	}
+	h := (&Config{Headers: HeadersOf("firefox", set)}).GetRequestHeader()
+	if h.Get("User-Agent") != FirefoxUA || h.Get("X-Key") != "1" || h.Get("Priority") != "u=4" || len(h["Sec-CH-UA"]) != 0 {
+		t.Fatalf("got %v", h)
+	}
+	if len(set) != 1 {
+		t.Fatalf("the config of the user changed: %v", set)
+	}
+}
+
 func TestPingPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		period    time.Duration
