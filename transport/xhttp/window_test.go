@@ -4,8 +4,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
+
+	tlsC "github.com/metacubex/mihomo/component/tls"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/http2"
@@ -86,6 +89,10 @@ func TestHeadersOf(t *testing.T) {
 	if h.Get("User-Agent") != FirefoxUA || h.Get("X-Key") != "1" || h.Get("Priority") != "u=4" || len(h["Sec-CH-UA"]) != 0 {
 		t.Fatalf("got %v", h)
 	}
+	h = (&Config{Headers: HeadersOf(tlsC.BrowserOf("edge"), set)}).GetRequestHeader()
+	if ua := h.Get("User-Agent"); !strings.HasPrefix(ua, ChromeUA+" Edg/") || !strings.Contains(h["Sec-CH-UA"][0], `"Microsoft Edge"`) {
+		t.Fatalf("got %v", h)
+	}
 	if len(set) != 1 {
 		t.Fatalf("the config of the user changed: %v", set)
 	}
@@ -99,6 +106,7 @@ func TestPingPolicy(t *testing.T) {
 		onRequest bool
 	}{
 		{0, "chrome", 0, true},
+		{0, "edge", 0, true},
 		{0, "firefox", 58 * time.Second, false},
 		{0, "safari", 45 * time.Second, false},
 		{16 * time.Second, "chrome", 16 * time.Second, false},

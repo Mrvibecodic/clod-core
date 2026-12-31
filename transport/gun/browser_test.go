@@ -87,6 +87,12 @@ func TestUpdatesOfADownload(t *testing.T) {
 	}
 }
 
+func TestEdgeIsLikeChrome(t *testing.T) {
+	if stepsOf(tlsC.Edge) != stepsOf(tlsC.Chrome) || DefaultWindow(tlsC.Edge) != DefaultWindow(tlsC.Chrome) || MaxData(tlsC.Edge) != MaxData(tlsC.Chrome) {
+		t.Fatal("not like Chrome")
+	}
+}
+
 func TestServerKeepsAWindowWhileTheUpdateIsHeld(t *testing.T) {
 	for _, browser := range []string{tlsC.Chrome, tlsC.Firefox, tlsC.Safari} {
 		if left := DefaultWindow(browser) - int(stepsOf(browser).stream); left < 3<<20 {
