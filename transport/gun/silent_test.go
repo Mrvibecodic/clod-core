@@ -72,7 +72,9 @@ type quietStand struct {
 	conns  []*quietConn
 }
 
-func newQuietStand(t *testing.T, pingInterval int) *quietStand {
+// serveEcho — сервер gRPC, который отвечает тем же, что получил.
+func serveEcho(t *testing.T, ln net.Listener) {
+	t.Helper()
 	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +83,6 @@ func newQuietStand(t *testing.T, pingInterval int) *quietStand {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &quietStand{}
 	echo := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		w.(stdhttp.Flusher).Flush()
 		b := make([]byte, 64)
@@ -94,10 +95,15 @@ func newQuietStand(t *testing.T, pingInterval int) *quietStand {
 			w.(stdhttp.Flusher).Flush()
 		}
 	})
-	ln := make(pipeListener)
 	srv := &stdhttp.Server{Handler: echo, TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"h2"}}}
 	go srv.ServeTLS(ln, "", "")
 	t.Cleanup(func() { srv.Close() })
+}
+
+func newQuietStand(t *testing.T, pingInterval int) *quietStand {
+	s := &quietStand{}
+	ln := make(pipeListener)
+	serveEcho(t, ln)
 	s.client = NewClient(func() *Transport {
 		return NewTransport(func(context.Context, string, string) (net.Conn, error) {
 			near, far := net.Pipe()
