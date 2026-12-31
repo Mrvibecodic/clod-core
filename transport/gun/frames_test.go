@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/common/httputils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/transport/vmess"
 
 	"github.com/metacubex/http"
@@ -364,7 +365,7 @@ func recordLengths(wire []byte) (lengths []int) {
 	return lengths
 }
 
-func startTransport(t *testing.T, size int64, wire *sentWire) (conn net.Conn, finish func()) {
+func startTransport(t *testing.T, fingerprint string, size int64, wire *sentWire) (conn net.Conn, finish func()) {
 	t.Helper()
 	received := make(chan error, 1)
 	addr := startServer(t, func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
@@ -375,7 +376,7 @@ func startTransport(t *testing.T, size int64, wire *sentWire) (conn net.Conn, fi
 	tr := NewTransport(func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		return countingConn{conn, wire}, err
-	}, &vmess.TLSConfig{Host: "example.com", SkipCertVerify: true, ClientFingerprint: "chrome", NextProtos: []string{"h2"}}, &Config{Host: "example.com"})
+	}, &vmess.TLSConfig{Host: "example.com", SkipCertVerify: true, ClientFingerprint: fingerprint, NextProtos: []string{"h2"}}, &Config{Host: "example.com"})
 	conn, err := tr.Dial()
 	if err != nil {
 		t.Fatal(err)
@@ -395,6 +396,8 @@ func startTransport(t *testing.T, size int64, wire *sentWire) (conn net.Conn, fi
 	}
 }
 
+const chromeHunk = tlsC.MaxRecord - frameHeaderLen - hunkHeaderLen
+
 type headroomReader struct{ io.Reader }
 
 func (headroomReader) FrontHeadroom() int { return 16 }
@@ -406,15 +409,15 @@ func TestTransportUpload(t *testing.T) {
 		limit  int
 		upload func(net.Conn, io.Reader) error
 	}{
-		{"copy", size/maxHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
+		{"copy", size/chromeHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
 			_, err := bufio.Copy(N.NewExtendedConn(conn), r)
 			return err
 		}},
-		{"headroom", size/maxHunk*9/4 + 40, func(conn net.Conn, r io.Reader) error {
+		{"headroom", size/chromeHunk*9/4 + 40, func(conn net.Conn, r io.Reader) error {
 			_, err := bufio.Copy(N.NewExtendedConn(conn), headroomReader{r})
 			return err
 		}},
-		{"write", size/maxHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
+		{"write", size/chromeHunk*5/4 + 40, func(conn net.Conn, r io.Reader) error {
 			b, err := io.ReadAll(r)
 			if err != nil {
 				return err
@@ -428,7 +431,7 @@ func TestTransportUpload(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var wire sentWire
-			conn, finish := startTransport(t, size, &wire)
+			conn, finish := startTransport(t, "chrome", size, &wire)
 			if err := test.upload(conn, io.LimitReader(rand.Reader, size)); err != nil {
 				t.Fatal(err)
 			}
@@ -440,11 +443,38 @@ func TestTransportUpload(t *testing.T) {
 	}
 }
 
+// Firefox кладёт в запись кадр DATA на 16000 байт, Chrome заполняет её.
+func TestUploadRecordsOfTheBrowser(t *testing.T) {
+	const size = 4 << 20
+	for fingerprint, want := range map[string]int{"chrome": tlsC.MaxRecord, "firefox": 16000 + frameHeaderLen} {
+		t.Run(fingerprint, func(t *testing.T) {
+			var wire sentWire
+			conn, finish := startTransport(t, fingerprint, size, &wire)
+			if _, err := bufio.Copy(N.NewExtendedConn(conn), io.LimitReader(rand.Reader, size)); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+			full := 0
+			for _, n := range recordLengths(wire.bytes()) {
+				switch n -= 5 + 1 + 16; {
+				case n > want:
+					t.Fatalf("got a record of %d", n)
+				case n == want:
+					full++
+				}
+			}
+			if full < size/want*3/4 {
+				t.Fatalf("got %d records of %d", full, want)
+			}
+		})
+	}
+}
+
 func TestTransportShort(t *testing.T) {
 	const size, writes = 100, 4 * paddedRecords
 	const least = 5 + 9 + 5 + 1 + 1 + size + 1 + 16
 	var wire sentWire
-	conn, finish := startTransport(t, writes*(size+7), &wire)
+	conn, finish := startTransport(t, "chrome", writes*(size+7), &wire)
 	for i := 0; i < writes; i++ {
 		if _, err := conn.Write(make([]byte, size)); err != nil {
 			t.Fatal(err)
@@ -475,7 +505,7 @@ func TestWriterMTU(t *testing.T) {
 			t.Fatal(err)
 		}
 		if want == 0 {
-			want = maxHunk
+			want = chromeHunk
 		}
 		if got := conn.(*Conn).WriterMTU(); got != want {
 			t.Fatalf("got %d, want %d", got, want)

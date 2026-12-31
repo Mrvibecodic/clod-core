@@ -57,6 +57,7 @@ type Conn struct {
 	reader   io.ReadCloser
 	remain   int
 	mtu      int
+	hunk     int // most payload for one DATA frame, 0 is no limit
 
 	closeMutex sync.Mutex
 	closed     bool
@@ -138,12 +139,12 @@ func (g *Conn) read(b []byte) (n int, err error) {
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
-	for g.mtu > 0 && len(b) > maxHunk {
-		if _, err = g.writeHunk(b[:maxHunk]); err != nil {
+	for g.hunk > 0 && len(b) > g.hunk {
+		if _, err = g.writeHunk(b[:g.hunk]); err != nil {
 			return n, err
 		}
-		n += maxHunk
-		b = b[maxHunk:]
+		n += g.hunk
+		b = b[g.hunk:]
 	}
 	if _, err = g.writeHunk(b); err != nil {
 		return n, err
@@ -179,7 +180,7 @@ func (g *Conn) writeHunk(b []byte) (n int, err error) {
 
 func (g *Conn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
-	if g.mtu > 0 && buffer.Len() > maxHunk {
+	if g.hunk > 0 && buffer.Len() > g.hunk {
 		_, err := g.Write(buffer.Bytes())
 		return err
 	}
@@ -281,6 +282,7 @@ func (g *Conn) SetDeadline(t time.Time) error {
 type Transport struct {
 	transport *h2dial.Transport
 	cfg       *Config
+	hunk      int
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
@@ -302,7 +304,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	if tlsConfig != nil {
 		browser = tlsC.BrowserOf(tlsConfig.ClientFingerprint)
 	}
-	wrap := &Transport{cfg: gunCfg}
+	wrap := &Transport{cfg: gunCfg, hunk: MaxData(browser) - hunkHeaderLen}
 	pingInterval := time.Duration(gunCfg.PingInterval) * time.Second
 	if pingInterval < 0 {
 		pingInterval = 0
@@ -453,9 +455,10 @@ func (t *Transport) Dial() (net.Conn, error) {
 		},
 		writer: writer,
 		mtu:    t.cfg.WriterMTU,
+		hunk:   t.hunk,
 	}
 	if conn.mtu == 0 {
-		conn.mtu = maxHunk
+		conn.mtu = t.hunk
 	}
 
 	t.count.Add(1)

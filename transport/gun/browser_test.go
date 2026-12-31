@@ -96,15 +96,17 @@ func TestServerKeepsAWindowWhileTheUpdateIsHeld(t *testing.T) {
 }
 
 func TestUpdatesGoOutApart(t *testing.T) {
-	steps := stepsOf(tlsC.Chrome)
-	raw, conn, _ := opened(t, 0, tlsC.Chrome, func() {})
-	both := clientFrames(t, func(f *http2.Framer) {
-		f.WriteWindowUpdate(0, steps.conn)
-		f.WriteWindowUpdate(1, steps.stream)
-	})[clientPrefaceLen:]
-	conn.Write(both)
-	if len(raw.all) != 2 || len(raw.all[0]) != windowUpdateLen || len(raw.all[1]) != windowUpdateLen {
-		t.Fatalf("got %v", raw.all)
+	for _, browser := range []string{tlsC.Chrome, tlsC.Firefox} {
+		steps := stepsOf(browser)
+		raw, conn, _ := opened(t, 0, browser, func() {})
+		both := clientFrames(t, func(f *http2.Framer) {
+			f.WriteWindowUpdate(0, steps.conn)
+			f.WriteWindowUpdate(1, steps.stream)
+		})[clientPrefaceLen:]
+		conn.Write(both)
+		if len(raw.all) != 2 || len(raw.all[0]) != windowUpdateLen || len(raw.all[1]) != windowUpdateLen {
+			t.Fatalf("%s: got %v", browser, raw.all)
+		}
 	}
 }
 

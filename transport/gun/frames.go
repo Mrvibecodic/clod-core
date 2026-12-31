@@ -48,8 +48,17 @@ const (
 	paddedRecords    = 8
 	maxRecordPadding = 255
 
-	maxHunk = tlsC.MaxRecord - frameHeaderLen - 5 - 1 - 2
+	hunkHeaderLen = 5 + 1 + 2
 )
+
+// MaxData — сколько байт тела запроса браузер кладёт в кадр DATA. Кадр уходит
+// своей записью TLS, у Chrome — полной.
+func MaxData(browser string) int {
+	if browser == tlsC.Firefox {
+		return 16000
+	}
+	return tlsC.MaxRecord - frameHeaderLen
+}
 
 // windowSteps — сколько принятых байт браузер копит до WINDOW_UPDATE потока и соединения.
 type windowSteps struct {
@@ -63,7 +72,7 @@ type windowSteps struct {
 func stepsOf(browser string) windowSteps {
 	switch browser {
 	case tlsC.Firefox:
-		return windowSteps{stream: 4 << 20, conn: 4 << 20}
+		return windowSteps{stream: 4 << 20, conn: 4 << 20, apart: true}
 	case tlsC.Safari:
 		return windowSteps{stream: 500000, conn: 5 << 20}
 	}
@@ -100,6 +109,7 @@ type frameConn struct {
 	out     []byte
 
 	records *tlsC.RecordWriter
+	full    int // запись с кадром DATA на MaxData
 	short   map[uint32]int
 	pad     bool
 
@@ -130,6 +140,7 @@ func newFrameConn(conn net.Conn, browser string, onSilent func()) *frameConn {
 		steps:   stepsOf(browser),
 		held:    make(map[uint32]heldWindow),
 		records: tlsC.NewRecordWriter(conn),
+		full:    frameHeaderLen + MaxData(browser),
 		short:   make(map[uint32]int),
 
 		onSilent: onSilent,
@@ -349,7 +360,7 @@ func (c *frameConn) watch() {
 func (c *frameConn) send() (err error) {
 	pad := c.pad
 	c.pad = false
-	if pad && c.records != nil && len(c.out)+maxRecordPadding <= tlsC.MaxRecord {
+	if pad && c.records != nil && len(c.out)+maxRecordPadding <= c.full {
 		_, err = c.records.WriteRecord(c.out, randv2.IntN(maxRecordPadding+1))
 	} else {
 		_, err = c.Conn.Write(c.out)
@@ -406,7 +417,7 @@ func (c *frameConn) frame() error {
 }
 
 func (c *frameConn) data(stream uint32, length int) {
-	if length > 0 && length+maxRecordPadding <= tlsC.MaxRecord && c.short[stream] < paddedRecords {
+	if length > 0 && frameHeaderLen+length+maxRecordPadding <= c.full && c.short[stream] < paddedRecords {
 		if len(c.short) >= maxHeldWindows {
 			c.short = make(map[uint32]int)
 		}

@@ -675,6 +675,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			Path:                 v.option.XHTTPOpts.Path,
 			Mode:                 v.option.XHTTPOpts.Mode,
 			Headers:              xhttp.HeadersOf(browser, v.option.XHTTPOpts.Headers),
+			Browser:              browser,
 			NoGRPCHeader:         v.option.XHTTPOpts.NoGRPCHeader,
 			XPaddingBytes:        v.option.XHTTPOpts.XPaddingBytes,
 			XPaddingObfsMode:     v.option.XHTTPOpts.XPaddingObfsMode,
