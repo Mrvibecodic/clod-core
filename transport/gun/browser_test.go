@@ -405,3 +405,40 @@ func TestTransportTakesTheBrowserOfTheNode(t *testing.T) {
 		t.Fatalf("got %d", got)
 	}
 }
+
+// opening — первые кадры сервера, кроме gRPC-Go все объявляют кадры больше 16384.
+func opening(t *testing.T, frameSize uint32) []byte {
+	return clientFrames(t, func(f *http2.Framer) {
+		f.WriteSettings(http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 250}, http2.Setting{ID: http2.SettingMaxFrameSize, Val: frameSize})
+		f.WriteSettingsAck()
+		f.WriteData(1, false, []byte("answer"))
+	})[clientPrefaceLen:]
+}
+
+func TestPingsAreFreeUnlessTheServerCountsThem(t *testing.T) {
+	for frameSize, want := range map[uint32]int{16384: 2, 1 << 20: 10} {
+		synctest.Test(t, func(t *testing.T) {
+			raw := &serverSays{b: opening(t, frameSize)}
+			conn := newFrameConn(raw, tlsC.Chrome, func() { t.Error("told of silence") })
+			defer conn.Close()
+			conn.Write([]byte(http2.ClientPreface))
+			for len(raw.b) > 0 {
+				conn.Read(make([]byte, 7))
+			}
+			f := http2.NewFramer(conn, nil)
+			pings := 0
+			for i := range uint32(10) {
+				time.Sleep(time.Minute)
+				headers(f, 2*i+3, true)
+				if slices.Contains(raw.take(), http2.FramePing) {
+					pings++
+				}
+				raw.b = clientFrames(t, func(f *http2.Framer) { f.WritePing(true, [8]byte{}) })[clientPrefaceLen:]
+				conn.Read(make([]byte, 100))
+			}
+			if pings != want {
+				t.Fatalf("frames of %d: %d pings in 10 minutes, want %d", frameSize, pings, want)
+			}
+		})
+	}
+}
