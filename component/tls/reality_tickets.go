@@ -199,6 +199,18 @@ func WithRedial(ctx context.Context, addr string, dial func(context.Context) (ne
 	return context.WithValue(ctx, redialKey{}, &redial{addr: addr, dial: dial})
 }
 
+type withoutTicketKey struct{}
+
+// WithoutTicket — рукопожатия с этим контекстом полные.
+func WithoutTicket(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutTicketKey{}, true)
+}
+
+func TakesTicket(ctx context.Context) bool {
+	r := redialFrom(ctx)
+	return r != nil && r.dial != nil && ctx.Value(withoutTicketKey{}) == nil
+}
+
 func redialFrom(ctx context.Context) *redial {
 	r, _ := ctx.Value(redialKey{}).(*redial)
 	return r

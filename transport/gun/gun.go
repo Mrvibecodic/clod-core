@@ -370,7 +370,6 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			MaxReceiveBufferPerStream: DefaultWindow(browser),
 		},
 	})
-	wrap.transport.Patient = true
 	if browser == tlsC.Firefox && gunCfg.PingInterval == 0 {
 		wrap.transport.IdleConnTimeout = firefoxIdle
 	}
