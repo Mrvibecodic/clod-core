@@ -1,625 +1,571 @@
+//go:debug asynctimerchan=0
+
+//go:build go1.25
+
 package h2dial
 
 import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"math/rand"
 	"net"
-	"os"
+	stdhttp "net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/metacubex/mihomo/common/httputils"
+	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
+	tlsC "github.com/metacubex/mihomo/component/tls"
+
 	"github.com/metacubex/http"
-	"github.com/metacubex/http/httptest"
 	"github.com/metacubex/http/httptrace"
 )
 
-// dialCounter считает dial'ы и открытые ими TCP-соединения.
-type dialCounter struct {
-	dials   atomic.Int64
-	open    atomic.Int64
-	maxOpen atomic.Int64
-}
+var errRefused = errors.New("refused")
 
-func (d *dialCounter) track(c net.Conn) net.Conn {
-	n := d.open.Add(1)
-	for m := d.maxOpen.Load(); n > m && !d.maxOpen.CompareAndSwap(m, n); m = d.maxOpen.Load() {
+type pipeListener chan net.Conn
+
+func (l pipeListener) Accept() (net.Conn, error) {
+	conn, ok := <-l
+	if !ok {
+		return nil, net.ErrClosed
 	}
-	return &countedConn{Conn: c, d: d}
+	return conn, nil
 }
 
-type countedConn struct {
+func (l pipeListener) Close() error   { close(l); return nil }
+func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// path — что будет с одной попыткой.
+type path struct {
+	lookup time.Duration // сколько ищется адрес
+	tcp    time.Duration // когда установлен TCP
+	hello  time.Duration // сколько сервер молчит после него
+	half   bool          // после начала ответа сервер замолкает
+	lag    time.Duration // на сколько опаздывает каждое чтение
+	err    error
+}
+
+const never = 1000 * time.Hour
+
+// stand — транспорт и сервер, между которыми попытки идут по path.
+type stand struct {
+	*Transport
+	t      *testing.T
+	path   func(n int, at time.Duration) path
+	ln     pipeListener
+	began  time.Time
+	mu     sync.Mutex
+	starts []time.Duration
+	conns  []*standConn
+	full   []bool // попытка шла без билета
+}
+
+type standConn struct {
 	net.Conn
-	d    *dialCounter
-	once sync.Once
+	far    net.Conn
+	ctx    context.Context
+	lag    time.Duration
+	closed atomic.Bool
 }
 
-func (c *countedConn) Close() error {
-	c.once.Do(func() { c.d.open.Add(-1) })
+func (c *standConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	time.Sleep(c.lag)
+	return n, err
+}
+
+func (c *standConn) Close() error {
+	c.closed.Store(true)
 	return c.Conn.Close()
 }
 
-// transportMaker — фабрика HTTP/2-транспортов со склейкой, каждый dial — это
-// dialRaw и рукопожатие handshake.
-func transportMaker(dialRaw func(context.Context) (net.Conn, error), handshake func(context.Context, net.Conn) (net.Conn, error)) func() http.RoundTripper {
-	return func() http.RoundTripper {
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		return Coalesce(&http.Transport{
-			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				raw, err := dialRaw(ctx)
-				if err != nil {
-					return nil, err
-				}
-				conn, err := handshake(ctx, TCPUp(ctx, raw))
-				if err != nil {
-					_ = raw.Close()
-					return nil, err
-				}
-				return conn, nil
-			},
-			Protocols: protocols,
+func wait(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func newStand(t *testing.T, streams int, path func(n int, at time.Duration) path) *stand {
+	t.Helper()
+	cert, key, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair([]byte(cert), []byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &stand{t: t, path: path, ln: make(pipeListener), began: time.Now()}
+	srv := &stdhttp.Server{
+		Handler: stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			time.Sleep(10 * time.Millisecond)
+			_, _ = w.Write([]byte("ok"))
+		}),
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"h2"}},
+		HTTP2:     &stdhttp.HTTP2Config{MaxConcurrentStreams: streams},
+	}
+	go srv.ServeTLS(s.ln, "", "")
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	s.Transport = Coalesce(&http.Transport{DialTLSContext: s.dial, Protocols: protocols})
+	t.Cleanup(func() {
+		httputils.CloseTransport(s.Transport)
+		time.Sleep(time.Minute)
+		srv.Close()
+	})
+	return s
+}
+
+func (s *stand) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	s.mu.Lock()
+	at := time.Since(s.began)
+	s.starts = append(s.starts, at)
+	s.full = append(s.full, !tlsC.TakesTicket(tlsC.WithRedial(ctx, "", func(context.Context) (net.Conn, error) { return nil, errRefused })))
+	p := s.path(len(s.starts), at)
+	s.mu.Unlock()
+	found := dialer.Resolving(ctx)
+	err := wait(ctx, p.lookup)
+	found()
+	if err == nil {
+		err = wait(ctx, p.tcp)
+	}
+	if err == nil {
+		err = p.err
+	}
+	if err != nil {
+		return nil, err
+	}
+	near, far := net.Pipe()
+	conn := &standConn{Conn: near, far: far, ctx: ctx, lag: p.lag}
+	s.mu.Lock()
+	s.conns = append(s.conns, conn)
+	s.mu.Unlock()
+	if p.half {
+		go func() {
+			_, _ = far.Read(make([]byte, 4096))
+			_, _ = far.Write([]byte{22, 3, 3, 1, 0, 2})
+		}()
+	} else if p.hello != never {
+		time.AfterFunc(p.hello, func() { s.ln <- far })
+	}
+	tc := tls.Client(TCPUp(ctx, conn), &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tc, nil
+}
+
+func (s *stand) get(ctx context.Context, host string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+host+"/", nil)
+	resp, err := s.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return err
+}
+
+// burst — n запросов разом; сколько из них не прошло и за сколько.
+func (s *stand) burst(n int, timeout time.Duration) (failed int, took time.Duration) {
+	began := time.Now()
+	errs := make(chan error, n)
+	for range n {
+		go func() { errs <- s.get(context.Background(), "a.example", timeout) }()
+	}
+	for range n {
+		if <-errs != nil {
+			failed++
+		}
+	}
+	return failed, time.Since(began)
+}
+
+func (s *stand) open() (n int) {
+	synctest.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conns {
+		if !c.closed.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+// drop: сервер рвёт все соединения.
+func (s *stand) drop() {
+	s.mu.Lock()
+	for _, c := range s.conns {
+		_ = c.far.Close()
+	}
+	s.mu.Unlock()
+	synctest.Wait()
+}
+
+func (s *stand) dialsAt(want ...time.Duration) {
+	s.t.Helper()
+	synctest.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	near := func(a, b time.Duration) bool { return (a - b).Abs() <= 20*time.Millisecond }
+	if !slices.EqualFunc(s.starts, want, near) {
+		s.t.Fatalf("dials at %v, want %v", s.starts, want)
+	}
+}
+
+func bubble(t *testing.T, name string, f func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
+}
+
+func steady(p path) func(int, time.Duration) path {
+	return func(int, time.Duration) path { return p }
+}
+
+func first(p, others path) func(int, time.Duration) path {
+	return func(n int, _ time.Duration) path {
+		if n == 1 {
+			return p
+		}
+		return others
+	}
+}
+
+const ms = time.Millisecond
+
+// Сессия ждёт соединения 5 секунд. Залп должен пережить всё, что за это время
+// проходит, и не открыть лишнего.
+func TestBurst(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path  func(int, time.Duration) path
+		took  time.Duration
+		dials []time.Duration
+	}{
+		"healthy":           {steady(path{tcp: 50 * ms}), 60 * ms, []time.Duration{0}},
+		"slow handshake":    {steady(path{hello: 1900 * ms}), 1910 * ms, []time.Duration{0}},
+		"slow server":       {steady(path{hello: 3900 * ms}), 3910 * ms, []time.Duration{0, 2000 * ms}},
+		"long way":          {steady(path{tcp: 1400 * ms, hello: 1400 * ms}), 2810 * ms, []time.Duration{0, 250 * ms}},
+		"lost SYN":          {first(path{tcp: never}, path{}), 260 * ms, []time.Duration{0, 250 * ms}},
+		"first hangs":       {first(path{hello: never}, path{}), 2010 * ms, []time.Duration{0, 2000 * ms}},
+		"hangs half way":    {first(path{half: true}, path{}), 2010 * ms, []time.Duration{0, 2000 * ms}},
+		"second refused":    {func(n int, _ time.Duration) path { return []path{{tcp: 600 * ms}, {err: errRefused}}[n-1] }, 610 * ms, []time.Duration{0, 250 * ms}},
+		"first refused":     {first(path{tcp: 300 * ms, err: errRefused}, path{tcp: 200 * ms}), 460 * ms, []time.Duration{0, 250 * ms}},
+		"long lookup":       {steady(path{lookup: 1600 * ms}), 1610 * ms, []time.Duration{0}},
+		"lost after lookup": {first(path{lookup: 300 * ms, tcp: never}, path{}), 510 * ms, []time.Duration{0, 500 * ms}},
+		"blocked for 3 s": {func(_ int, at time.Duration) path {
+			if at < 3*time.Second {
+				return path{hello: never}
+			}
+			return path{}
+		}, 4010 * ms, []time.Duration{0, 2000 * ms, 4000 * ms}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			s := newStand(t, 0, tc.path)
+			failed, took := s.burst(30, 5*time.Second)
+			if failed != 0 {
+				t.Fatalf("%d of 30 requests failed", failed)
+			}
+			if d := took - tc.took; d.Abs() > 30*ms {
+				t.Fatalf("took %v, want %v", took, tc.took)
+			}
+			s.dialsAt(tc.dials...)
+			if failed, _ = s.burst(30, 5*time.Second); failed != 0 {
+				t.Fatalf("%d of 30 requests failed over the warm connection", failed)
+			}
+			s.dialsAt(tc.dials...)
 		})
 	}
 }
 
-// coalescedTestTransport собирает транспорт со склейкой. delay имитирует RTT до сервера.
-func coalescedTestTransport(t *testing.T, addr string, d *dialCounter, delay time.Duration) http.RoundTripper {
-	t.Helper()
-	mk := transportMaker(func(ctx context.Context) (net.Conn, error) {
-		d.dials.Add(1)
-		if delay > 0 {
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+// Пока сервер не отвечает, новая попытка идёт раз в 2 секунды, сколько бы
+// запросов ни ждало, и только пока кто-то ждёт.
+func TestBlockedServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{hello: never}))
+		for range 9 {
+			go s.burst(5, 5*time.Second)
+			time.Sleep(time.Second)
 		}
-		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, err
+		if got := s.open(); got > 3 {
+			t.Fatalf("%d connections open at once", got)
 		}
-		return d.track(c), nil
-	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
-		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-		if err := tc.HandshakeContext(ctx); err != nil {
-			return nil, err
+		time.Sleep(time.Minute)
+		s.dialsAt(0, 2*time.Second, 4*time.Second, 6*time.Second, 8*time.Second, 10*time.Second, 12*time.Second)
+		if got := s.open(); got != 0 {
+			t.Fatalf("%d connections left open", got)
 		}
-		return tc, nil
 	})
-	rt := mk()
-	t.Cleanup(func() { rt.(*Transport).CloseIdleConnections() })
-	return rt
 }
 
-func h2TestServer(t *testing.T, maxStreams uint32, handler http.HandlerFunc) string {
-	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
-	srv.EnableHTTP2 = true
-	if maxStreams > 0 {
-		srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: int(maxStreams)}
-	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return srv.Listener.Addr().String()
+// Адрес ищется дольше срока попытки: запросы ждут свой срок, а не её.
+func TestHungLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, first(path{lookup: never}, path{}))
+		go s.burst(1, 5*time.Second)
+		time.Sleep(4 * time.Second)
+		if failed, _ := s.burst(5, 5*time.Second); failed != 0 {
+			t.Fatalf("%d of 5 requests failed", failed)
+		}
+		s.dialsAt(0, 5*time.Second)
+	})
 }
 
-// blackholeServer принимает TCP, читает ClientHello и не отвечает: так
-// выглядит рукопожатие, заблокированное после ClientHello.
-func blackholeServer(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	var conns []net.Conn
-	t.Cleanup(func() {
-		ln.Close()
-		mu.Lock()
-		for _, c := range conns {
-			c.Close()
+func TestRefusalGoesToAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, first(path{tcp: 50 * ms, err: errRefused}, path{}))
+		if failed, took := s.burst(30, 5*time.Second); failed != 30 || took > 100*ms {
+			t.Fatalf("%d of 30 requests failed in %v", failed, took)
 		}
-		mu.Unlock()
+		s.dialsAt(0)
+		if failed, _ := s.burst(30, 5*time.Second); failed != 0 {
+			t.Fatalf("%d of 30 requests failed after the refusal", failed)
+		}
+		s.dialsAt(0, 50*ms)
 	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
+}
+
+// Dial идёт, пока его ждёт хоть один запрос, неважно какой.
+func TestDialLastsAsLongAsItIsWaitedFor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, func(n int, _ time.Duration) path {
+			if n == 1 {
+				return path{hello: 150 * ms}
 			}
-			mu.Lock()
-			conns = append(conns, c)
-			mu.Unlock()
-			go func() {
-				b := make([]byte, 4096)
-				for {
-					if _, err := c.Read(b); err != nil {
-						return
-					}
+			return path{hello: never}
+		})
+		go s.burst(1, 50*ms)
+		time.Sleep(10 * ms)
+		if failed, _ := s.burst(5, 5*time.Second); failed != 0 {
+			t.Fatalf("%d of 5 requests failed after the first one left", failed)
+		}
+		s.dialsAt(0)
+		s.drop()
+		if failed, _ := s.burst(5, 100*ms); failed != 5 {
+			t.Fatal("got an answer from a silent server")
+		}
+		if got := s.open(); got != 0 {
+			t.Fatalf("%d connections open that nobody waits for", got)
+		}
+		s.path = steady(path{})
+		if _, took := s.burst(5, 5*time.Second); took > 50*ms {
+			t.Fatalf("the next request took %v", took)
+		}
+	})
+}
+
+// Сервер отвечает медленно, но не молчит.
+func TestSlowAnswerIsNotSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{lag: 1500 * ms}))
+		if failed, _ := s.burst(5, 30*time.Second); failed != 0 {
+			t.Fatalf("%d of 5 requests failed", failed)
+		}
+		s.dialsAt(0)
+	})
+}
+
+// Сервер мог замолчать из-за билета REALITY, а потерянный SYN тут ни при чём.
+func TestTicketIsNotOfferedToASilentServer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first path
+		full  []bool
+	}{
+		"silent":   {path{hello: never}, []bool{false, true}},
+		"lost SYN": {path{tcp: never}, []bool{false, false}},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			s := newStand(t, 0, first(tc.first, path{}))
+			s.burst(5, 5*time.Second)
+			if !slices.Equal(s.full, tc.full) {
+				t.Fatalf("full handshakes: %v, want %v", s.full, tc.full)
+			}
+		})
+	}
+}
+
+// Рукопожатие прошло, а соединение умерло: ждущие не висят.
+func TestDeadConnectionDoesNotHoldTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{}))
+		dial := s.DialTLSContext
+		s.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err == nil && len(s.starts) == 1 {
+				_ = conn.Close()
+			}
+			return conn, err
+		}
+		if failed, took := s.burst(10, 5*time.Second); failed > 1 || took > time.Second {
+			t.Fatalf("%d of 10 requests failed, took %v", failed, took)
+		}
+	})
+}
+
+// Опоздавшее соединение простаивает, как у браузера, а не обрывается.
+func TestSpare(t *testing.T) {
+	old := spareIdle
+	spareIdle = 5 * time.Second // сервер теста сам закрывает такое через 10
+	t.Cleanup(func() { spareIdle = old })
+	for name, tc := range map[string]struct {
+		end   func(*stand)
+		after time.Duration
+		left  int
+	}{
+		"by itself":          {func(*stand) {}, 2 * time.Second, 1},
+		"with the server":    {(*stand).drop, 0, 0},
+		"with the transport": {func(s *stand) { httputils.CloseTransport(s.Transport) }, 0, 0},
+	} {
+		bubble(t, name, func(t *testing.T) {
+			s := newStand(t, 0, steady(path{tcp: 300 * ms, hello: 300 * ms}))
+			if failed, _ := s.burst(30, 5*time.Second); failed != 0 {
+				t.Fatalf("%d of 30 requests failed", failed)
+			}
+			s.dialsAt(0, 250*ms)
+			time.Sleep(spareIdle - time.Second)
+			if got := s.open(); got != 2 {
+				t.Fatalf("%d connections open, want the working one and the spare", got)
+			}
+			tc.end(s)
+			time.Sleep(tc.after)
+			if got := s.open(); got != tc.left {
+				t.Fatalf("%d connections open in the end, want %d", got, tc.left)
+			}
+		})
+	}
+}
+
+// Опоздавшая попытка тоже кончается в свой срок.
+func TestHungSpareEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, first(path{hello: never}, path{}))
+		s.burst(5, 5*time.Second)
+		time.Sleep(attemptTimeout - 2100*ms)
+		if got := s.open(); got != 2 {
+			t.Fatalf("%d connections open, want 2: the handshake is not cut", got)
+		}
+		time.Sleep(200 * ms)
+		if got := s.open(); got != 1 {
+			t.Fatalf("%d connections open, want the working one", got)
+		}
+	})
+}
+
+// К контексту рабочего соединения привязаны его обёртки.
+func TestContextOfTheConnectionLives(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{}))
+		s.burst(5, 5*time.Second)
+		time.Sleep(time.Hour)
+		if err := s.conns[0].ctx.Err(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Соединение не берёт больше потоков: нужны ещё, но не по одному на запрос.
+func TestStreamLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 5, steady(path{tcp: 2 * ms}))
+		if failed, took := s.burst(30, 5*time.Second); failed != 0 || took > 3*time.Second {
+			t.Fatalf("%d of 30 requests failed, took %v", failed, took)
+		}
+		if got := len(s.starts); got > 10 {
+			t.Fatalf("%d dials", got)
+		}
+	})
+}
+
+func TestEachAddressHasItsDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{tcp: 50 * ms}))
+		var wg sync.WaitGroup
+		for i := range 40 {
+			wg.Go(func() {
+				if err := s.get(context.Background(), []string{"a.example", "b.example"}[i%2], time.Second); err != nil {
+					t.Error(err)
 				}
-			}()
+			})
 		}
-	}()
-	return ln.Addr().String()
-}
-
-func setDialTimeout(t *testing.T, d time.Duration) {
-	old, oldAttempt, oldTCP := coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout
-	coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout = d, d, d
-	t.Cleanup(func() { coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout = old, oldAttempt, oldTCP })
-}
-
-func setBackupAfter(t *testing.T, d time.Duration) {
-	old := coalescedBackupAfter
-	coalescedBackupAfter = d
-	t.Cleanup(func() { coalescedBackupAfter = old })
-}
-
-// roundTripTimeout — потолок для запроса без своего срока: тест с
-// поломанной склейкой должен упасть, а не повиснуть.
-const roundTripTimeout = 10 * time.Second
-
-func roundTrip(rt http.RoundTripper, ctx context.Context) error {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, roundTripTimeout)
-		defer cancel()
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://example.com/", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := rt.RoundTrip(req)
-	if err != nil {
-		return err
-	}
-	return resp.Body.Close()
-}
-
-// Параллельные запросы, каждый со своим сроком. Возвращает число ошибок и
-// время, за которое закончился последний.
-func burst(rt http.RoundTripper, n int, timeout time.Duration) (failed int64, took time.Duration) {
-	var wg sync.WaitGroup
-	var fails atomic.Int64
-	start := time.Now()
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			if roundTrip(rt, ctx) != nil {
-				fails.Add(1)
-			}
-		}()
-	}
-	wg.Wait()
-	return fails.Load(), time.Since(start)
-}
-
-func TestCoalesceDialsColdBurst(t *testing.T) {
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 30*time.Millisecond)
-
-	failed, _ := burst(rt, 100, 10*time.Second)
-	if failed != 0 {
-		t.Fatalf("%d of 100 requests failed", failed)
-	}
-	if got := d.dials.Load(); got != 1 {
-		t.Fatalf("cold burst of 100 requests made %d dials, want 1", got)
-	}
-	// Тёплый пул: новых соединений нет.
-	if failed, _ := burst(rt, 100, 10*time.Second); failed != 0 {
-		t.Fatalf("%d of 100 warm requests failed", failed)
-	}
-	if got := d.dials.Load(); got != 1 {
-		t.Fatalf("warm burst dialed again: %d dials total", got)
-	}
-}
-
-// Рукопожатие висит: в полёте ровно один сокет. Ждущие не тянут каждый свой
-// dial, а попытки идут одна за другой, по одной в срок, пока сессиям
-// соединение нужно; потом сокетов не остаётся.
-func TestCoalesceDialsBlackhole(t *testing.T) {
-	setDialTimeout(t, 300*time.Millisecond)
-	addr := blackholeServer(t)
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 0)
-
-	failed, _ := burst(rt, 20, 1500*time.Millisecond)
-	if failed != 20 {
-		t.Fatalf("%d of 20 requests failed, want all", failed)
-	}
-	if got := d.maxOpen.Load(); got != 1 {
-		t.Fatalf("%d TCP connections open at once, want 1", got)
-	}
-	// 1,5 с сессии при сроке попытки 300 мс: пять попыток, шестая на краю.
-	if got := d.dials.Load(); got < 4 || got > 6 {
-		t.Fatalf("%d dials, want one per attempt bound: 4 to 6", got)
-	}
-	waitFor(t, "sockets to close", time.Second, func() bool { return d.open.Load() == 0 })
-}
-
-// Соединение упёрлось в MAX_CONCURRENT_STREAMS: запросы не зависают, а
-// дополнительные соединения открываются по одному, а не на каждый запрос.
-func TestCoalesceDialsStreamLimit(t *testing.T) {
-	addr := h2TestServer(t, 5, func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
-		w.Write([]byte("ok"))
+		wg.Wait()
+		s.dialsAt(0, 0)
 	})
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 20*time.Millisecond)
-
-	failed, took := burst(rt, 30, 10*time.Second)
-	if failed != 0 {
-		t.Fatalf("%d of 30 requests failed", failed)
-	}
-	if got := d.dials.Load(); got > 10 {
-		t.Fatalf("30 requests over a 5-stream limit made %d dials", got)
-	}
-	if took > 3*time.Second {
-		t.Fatalf("30 requests took %v", took)
-	}
 }
 
-// Запрос ведущего ушёл, пока dial шёл: dial не бросается, его соединение
-// достаётся остальным. Dial медленный до TCP, но запасной здесь не про то.
-func TestCoalesceDialsLeaderGivesUp(t *testing.T) {
-	setBackupAfter(t, time.Second)
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 300*time.Millisecond)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	leaderDone := make(chan error, 1)
-	go func() { leaderDone <- roundTrip(rt, ctx) }()
-	time.Sleep(50 * time.Millisecond)
-
-	var wg sync.WaitGroup
-	var fails atomic.Int64
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if roundTrip(rt, context.Background()) != nil {
-				fails.Add(1)
-			}
-		}()
-	}
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	if err := <-leaderDone; err == nil {
-		t.Fatal("leader request succeeded despite being canceled")
-	}
-	wg.Wait()
-	if got := fails.Load(); got != 0 {
-		t.Fatalf("%d of 10 followers failed", got)
-	}
-	if got := d.dials.Load(); got != 1 {
-		t.Fatalf("%d dials, want 1", got)
-	}
-}
-
-// Ждущий, чей запрос отменили, выходит сразу, не дожидаясь повисшего ведущего.
-func TestCoalesceDialsFollowerGivesUp(t *testing.T) {
-	setDialTimeout(t, 5*time.Second)
-	addr := blackholeServer(t)
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 0)
-
-	leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelLeader()
-	leaderDone := make(chan struct{})
-	go func() {
-		roundTrip(rt, leaderCtx)
-		close(leaderDone)
-	}()
-	// Ведущий не должен пережить тест и попасть в проверку утечек следующего.
-	defer func() {
-		cancelLeader()
-		select {
-		case <-leaderDone:
-		case <-time.After(5 * time.Second):
-			t.Error("leader round trip did not return after cancel")
+func TestTraceOfTheRequestStays(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{}))
+		got := false
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { got = true }})
+		if err := s.get(ctx, "a.example", time.Second); err != nil || !got {
+			t.Fatalf("got %v, %v", got, err)
 		}
-	}()
-	time.Sleep(50 * time.Millisecond)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if err := roundTrip(rt, ctx); err == nil {
-		t.Fatal("follower succeeded against a blackhole")
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("canceled follower returned after %v", took)
-	}
-}
-
-// Ошибка не залипает: следующий запрос дозванивается заново.
-func TestCoalesceDialsRedialAfterFailure(t *testing.T) {
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var calls atomic.Int64
-	rt := transportMaker(func(ctx context.Context) (net.Conn, error) {
-		if calls.Add(1) == 1 {
-			return nil, errors.New("first dial fails")
-		}
-		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
-		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-		return tc, tc.HandshakeContext(ctx)
-	})()
-	defer rt.(*Transport).CloseIdleConnections()
-
-	if err := roundTrip(rt, context.Background()); err == nil {
-		t.Fatal("first request succeeded, want the dial error")
-	}
-	if err := roundTrip(rt, context.Background()); err != nil {
-		t.Fatalf("second request: %v", err)
-	}
-}
-
-// Свой GotConn запроса продолжает вызываться.
-func TestCoalesceDialsKeepsClientTrace(t *testing.T) {
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 0)
-
-	var got atomic.Bool
-	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { got.Store(true) },
 	})
-	if err := roundTrip(rt, ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !got.Load() {
-		t.Fatal("caller's GotConn hook was not called")
-	}
 }
 
-// returnsWithin проваливает тест, если fn не вернулась за d, вместо того чтобы
-// повиснуть вместе с ней.
-func returnsWithin(t *testing.T, d time.Duration, what string, fn func()) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fn()
-	}()
-	select {
-	case <-done:
-	case <-time.After(d):
-		t.Fatalf("%s did not return within %v", what, d)
-	}
-}
-
-// boundedDial — dial под сроком и паузами процесса, без склейки и запасной
-// попытки.
-func boundedDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
-	g, ctx := newGuardedDial(ctx)
-	return g.run(ctx, coalescedDialTimeout, dial, network, addr)
-}
-
-func TestBoundedDialTimeout(t *testing.T) {
-	setDialTimeout(t, 100*time.Millisecond)
-	start := time.Now()
-	var err error
-	returnsWithin(t, 2*time.Second, "bounded dial", func() {
-		_, err = boundedDial(context.Background(), func(ctx context.Context, _, _ string) (net.Conn, error) {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(3 * time.Second):
-				return nil, errors.New("dial context was never canceled")
-			}
-		}, "tcp", "x")
+// Запрос приходит, когда dial уже кончился, а соединения в пуле ещё нет.
+func TestRequestBeforeTheConnectionIsInThePool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStand(t, 0, steady(path{}))
+		dial := s.DialTLSContext
+		s.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			time.Sleep(150 * ms)
+			return conn, err
+		}
+		go s.burst(1, 5*time.Second)
+		time.Sleep(50 * ms)
+		if failed, _ := s.burst(5, 5*time.Second); failed != 0 {
+			t.Fatalf("%d of 5 requests failed", failed)
+		}
+		s.dialsAt(0)
 	})
-	if !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("err = %v, want deadline exceeded", err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("bounded dial returned after %v", took)
-	}
-
-	// Удачный dial: контекст после него не отменяется.
-	var dialCtx context.Context
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-	conn, err := boundedDial(context.Background(), func(ctx context.Context, _, _ string) (net.Conn, error) {
-		dialCtx = ctx
-		return c1, nil
-	}, "tcp", "x")
-	if err != nil || conn != c1 {
-		t.Fatalf("conn, err = %v, %v", conn, err)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if dialCtx.Err() != nil {
-		t.Fatalf("dial context canceled after a successful dial: %v", dialCtx.Err())
-	}
-	conn.Close()
 }
 
-// Обрыв после того, как dial вернулся, ничего не делает: контекст удачного
-// соединения не отменяется.
-func TestGuardedDialAbortAfterDone(t *testing.T) {
-	g, ctx := newGuardedDial(context.Background())
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-	conn, err := g.run(ctx, coalescedDialTimeout, func(context.Context, string, string) (net.Conn, error) { return c1, nil }, "tcp", "x")
-	if err != nil || conn != c1 {
-		t.Fatalf("conn, err = %v, %v", conn, err)
-	}
-	g.abort(errCoalescedDialAbandoned)
-	if ctx.Err() != nil {
-		t.Fatalf("context canceled after the dial returned: %v", ctx.Err())
-	}
-	conn.Close()
-}
-
-// Ведущий дозвонился, но соединение негодное: рукопожатие прошло, а до h2
-// дело не дошло. Ждущие не висят: либо получают ту же ошибку, либо
-// дозваниваются сами, и следующий запрос идёт по рабочему соединению.
-func TestCoalesceDialsUnusableLeaderConn(t *testing.T) {
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var calls atomic.Int64
-	rt := transportMaker(func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
-		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-		if err := tc.HandshakeContext(ctx); err != nil {
-			return nil, err
+// Запросы с разными сроками, сервер то рвёт соединения, то молчит: ни один не
+// переживает свой срок, и после всего ничего не остаётся.
+func TestChurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		paths := []path{{}, {tcp: 300 * ms}, {hello: 400 * ms}, {hello: never}, {tcp: never}, {half: true}, {err: errRefused}, {lookup: 300 * ms}}
+		s := newStand(t, 8, func(int, time.Duration) path { return paths[rand.Intn(len(paths))] })
+		stop := time.Now().Add(time.Minute)
+		var wg sync.WaitGroup
+		for range 40 {
+			wg.Go(func() {
+				for time.Now().Before(stop) {
+					timeout := time.Duration(1+rand.Intn(5000)) * ms
+					began := time.Now()
+					_ = s.get(context.Background(), "a.example", timeout)
+					if took := time.Since(began); took > timeout+ms {
+						t.Errorf("a request with %v took %v", timeout, took)
+					}
+					time.Sleep(time.Duration(rand.Intn(100)) * ms)
+				}
+			})
 		}
-		if calls.Add(1) == 1 {
-			tc.Close()
+		for time.Now().Before(stop) {
+			time.Sleep(time.Duration(100+rand.Intn(3000)) * ms)
+			s.drop()
 		}
-		return tc, nil
-	})()
-	defer rt.(*Transport).CloseIdleConnections()
-
-	start := time.Now()
-	burst(rt, 5, 5*time.Second)
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("requests behind an unusable leader connection took %v", took)
-	}
-	if calls.Load() < 1 {
-		t.Fatal("no dial happened")
-	}
-	if err := roundTrip(rt, context.Background()); err != nil {
-		t.Fatalf("request after the unusable connection: %v", err)
-	}
-}
-
-// slowFirstWrite задерживает первую запись: net/http пишет h2 preface, пока
-// настраивает соединение, то есть до того, как положить его в пул.
-type slowFirstWrite struct {
-	net.Conn
-	once  sync.Once
-	delay time.Duration
-}
-
-func (c *slowFirstWrite) Write(b []byte) (int, error) {
-	c.once.Do(func() { time.Sleep(c.delay) })
-	return c.Conn.Write(b)
-}
-
-// Запрос пришёл, когда dial ведущего уже вернулся, а соединение ещё не в пуле
-// (net/http настраивает h2): он ждёт соединение ведущего, а не дозванивается.
-func TestCoalesceDialsPublicationWindow(t *testing.T) {
-	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
-	var dials atomic.Int64
-	dialed := make(chan struct{})
-	rt := transportMaker(func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	}, func(ctx context.Context, c net.Conn) (net.Conn, error) {
-		tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-		if err := tc.HandshakeContext(ctx); err != nil {
-			return nil, err
+		wg.Wait()
+		httputils.CloseTransport(s.Transport)
+		time.Sleep(attemptTimeout)
+		if got := s.open(); got != 0 {
+			t.Fatalf("%d connections left open", got)
 		}
-		if dials.Add(1) == 1 {
-			defer close(dialed)
-		}
-		return &slowFirstWrite{Conn: tc, delay: 150 * time.Millisecond}, nil
-	})()
-	defer rt.(*Transport).CloseIdleConnections()
-
-	first := make(chan error, 1)
-	go func() { first <- roundTrip(rt, context.Background()) }()
-	select {
-	case <-dialed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first dial did not finish")
-	}
-	// Dial вернулся, соединение настраивается ещё 150 мс.
-	time.Sleep(20 * time.Millisecond)
-	if err := roundTrip(rt, context.Background()); err != nil {
-		t.Fatalf("second request: %v", err)
-	}
-	if err := <-first; err != nil {
-		t.Fatalf("first request: %v", err)
-	}
-	if got := dials.Load(); got != 1 {
-		t.Fatalf("request in the publication window made its own dial: %d dials, want 1", got)
-	}
-}
-
-// Ведущий повис. Пока попытка висит, ждущие ждут её и второй не начинают.
-// Оборванная по сроку попытка ошибку не раздаёт: следующую начинает ждущий,
-// чья сессия ещё ждёт, остальные встают за ним. Попытки идут одна за другой,
-// сокет в полёте один, и все сокеты закрываются, когда ждать некому.
-func TestCoalesceDialsSequentialAttempts(t *testing.T) {
-	setDialTimeout(t, 400*time.Millisecond)
-	addr := blackholeServer(t)
-	var d dialCounter
-	rt := coalescedTestTransport(t, addr, &d, 0)
-
-	var wg sync.WaitGroup
-	var errs [3]error
-	for i := range errs {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			defer cancel()
-			errs[i] = roundTrip(rt, ctx)
-		}(i)
-		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if got := d.dials.Load(); got != 1 {
-		t.Fatalf("%d dials behind a hanging attempt, want 1", got)
-	}
-	wg.Wait()
-	// Ведущий и ещё две-три попытки по сроку 400 мс за 1,5 с.
-	if got := d.dials.Load(); got < 3 || got > 4 {
-		t.Fatalf("%d dials in 1.5s with a 400ms attempt bound, want one after another: 3 or 4", got)
-	}
-	if got := d.maxOpen.Load(); got != 1 {
-		t.Fatalf("%d sockets open at once, want 1", got)
-	}
-	for i, err := range errs[1:] {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("waiter %d got the timed-out attempt's error instead of a new attempt", i+1)
-		}
-	}
-	waitFor(t, "abandoned dials to close", time.Second, func() bool { return d.open.Load() == 0 })
-}
-
-// Запрос получил соединение, оно его не приняло, и net/http ищет заново.
-// Dial прошлого поиска net/http запускает в своей горутине, и он может
-// начаться уже после dial'а нового: ожидание нового он не трогает. Dial,
-// опоздавший к уже нашедшему соединение поиску, не нужен никому.
-func TestCoalesceDialsLateDialOfEarlierGetConn(t *testing.T) {
-	rt := &dialRoundTrip{donec: make(chan struct{})}
-	rt.getConn()
-	rt.gotConn()
-	rt.getConn()
-	c2, retried, done := rt.startDial()
-	if done || !retried {
-		t.Fatalf("dial of the second getConn: done=%v retried=%v, want a retried dial", done, retried)
-	}
-	if _, _, done := rt.startDial(); done {
-		t.Fatal("a late dial of the first getConn was refused while the second still waits")
-	}
-	select {
-	case <-c2:
-		t.Fatal("a late dial of the first getConn released the second getConn's dial")
-	default:
-	}
-	rt.gotConn()
-	select {
-	case <-c2:
-	default:
-		t.Fatal("GotConn did not release the dial")
-	}
-	if _, _, done := rt.startDial(); !done {
-		t.Fatal("a dial after the last getConn got a connection was not refused")
-	}
-	rt.finish()
-	if _, _, done := rt.startDial(); !done {
-		t.Fatal("a dial after RoundTrip returned was not refused")
-	}
+	})
 }

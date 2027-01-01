@@ -70,7 +70,7 @@ func getRealityConnOnce(ctx context.Context, conn net.Conn, fingerprint UClientH
 	asksTickets := realityConfig.Psk && resumesSessions(fingerprint)
 	if asksTickets {
 		ticketsKey = ticketKey(ctx, conn, serverName, realityConfig, fingerprint)
-		if r := redialFrom(ctx); r != nil && r.dial != nil {
+		if TakesTicket(ctx) {
 			session = tickets.offer(ticketsKey)
 		}
 	}
