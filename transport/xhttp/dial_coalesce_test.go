@@ -3,6 +3,7 @@ package xhttp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -59,30 +60,6 @@ func leakCheck(t *testing.T) {
 	})
 }
 
-func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// В reuse-settings каждый транспорт держит одно соединение: max-connections
-// снова ограничивает сокеты.
-func TestCoalesceDialsReuseManager(t *testing.T) {
-	relay := newStandRelay(t, standServer(t, "stream-one"))
-	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "2"}, nil)
-	if failed, err := sessions(client, 50, 5*time.Second, 1<<10); failed != 0 {
-		t.Fatalf("%d of 50 sessions failed: %v", failed, err)
-	}
-	if got := relay.accepted.Load(); got != 2 {
-		t.Fatalf("max-connections=2 with 50 sessions made %d connections, want 2", got)
-	}
-}
-
 func TestCoalesceDialsPassThrough(t *testing.T) {
 	if CoalesceDials(nil, "") != nil {
 		t.Fatal("nil maker must stay nil")
@@ -97,93 +74,169 @@ func TestCoalesceDialsPassThrough(t *testing.T) {
 	}
 }
 
-// Полный путь клиента XHTTP: NewClient (он и ставит склейку) против
-// серверной части XHTTP по TLS h2. С max-connections=1 все сессии всех
-// режимов идут через одно TCP-соединение, данные доходят без искажений.
-func TestCoalesceDialsXHTTPClientModes(t *testing.T) {
+// standServer — серверная часть XHTTP по TLS h2 с эхом.
+func standServer(t *testing.T, mode string, streams int) string {
+	t.Helper()
+	handler, err := NewServerHandler(ServerOption{
+		Config: Config{Path: "/xhttp", Mode: mode, ScStreamUpServerSecs: "0"},
+		ConnHandler: func(conn net.Conn) {
+			defer conn.Close()
+			io.Copy(conn, conn)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: streams}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+// standClient собирает клиента XHTTP так же, как vless.go, и считает его соединения.
+func standClient(t *testing.T, addr, mode string, reuse *ReuseConfig) (client *Client, dials *atomic.Int64) {
+	t.Helper()
+	dials = new(atomic.Int64)
+	client, err := NewClient(&Config{Host: "example.com", Path: "/xhttp", Mode: mode, ReuseConfig: reuse}, func() http.RoundTripper {
+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
+			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
+			if err := tc.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			return tc, nil
+		}, nil, nil, 0, 0, "", nil)
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client, dials
+}
+
+// echoSession гоняет size байт через сессию и сверяет SHA-256.
+func echoSession(client *Client, timeout time.Duration, size int, seed int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := client.Dial(ctx)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(timeout))
+	msg := make([]byte, size)
+	for i := range msg {
+		msg[i] = byte((i*7 + seed) % 251)
+	}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(msg)
+		errc <- err
+	}()
+	h := sha256.New()
+	if _, err := io.CopyN(h, conn, int64(size)); err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	if err := <-errc; err != nil {
+		return fmt.Errorf("write: %w", err)
+	}
+	if want := sha256.Sum256(msg); !bytes.Equal(h.Sum(nil), want[:]) {
+		return fmt.Errorf("echo mismatch")
+	}
+	return nil
+}
+
+func sessions(client *Client, n int, timeout time.Duration, size int) (failed int64, firstErr error) {
+	var wg sync.WaitGroup
+	var fails atomic.Int64
+	var once sync.Once
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := echoSession(client, timeout, size, i); err != nil {
+				fails.Add(1)
+				once.Do(func() { firstErr = err })
+			}
+		}(i)
+	}
+	wg.Wait()
+	return fails.Load(), firstErr
+}
+
+// Рабочий сервер, все режимы: холодный всплеск из 50 сессий открывает ровно
+// max-connections соединений, тёплый — ни одного, данные доходят целыми. Без
+// reuse-settings соединение на сессию задумано и остаётся.
+func TestCoalesceDialsModes(t *testing.T) {
 	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
-		t.Run(mode, func(t *testing.T) {
-			leakCheck(t)
-			handler, err := NewServerHandler(ServerOption{
-				// Паддинг stream-up спит между записями по 20-80 с и замечает
-				// закрытый поток только после сна: в проверку утечек клиента
-				// эта серверная горутина не входит.
-				Config: Config{Path: "/xhttp", Mode: mode, ScStreamUpServerSecs: "0"},
-				ConnHandler: func(conn net.Conn) {
-					defer conn.Close()
-					io.Copy(conn, conn)
-				},
+		for _, reuse := range []bool{true, false} {
+			name := mode + "/reuse"
+			if !reuse {
+				name = mode + "/noreuse"
+			}
+			t.Run(name, func(t *testing.T) {
+				leakCheck(t)
+				var rc *ReuseConfig
+				if reuse {
+					rc = &ReuseConfig{MaxConnections: "2"}
+				}
+				client, dials := standClient(t, standServer(t, mode, 0), mode, rc)
+
+				if failed, err := sessions(client, 50, 10*time.Second, 32<<10); failed != 0 {
+					t.Fatalf("cold: %d of 50 sessions failed: %v", failed, err)
+				}
+				cold := dials.Swap(0)
+				if failed, err := sessions(client, 50, 10*time.Second, 32<<10); failed != 0 {
+					t.Fatalf("warm: %d of 50 sessions failed: %v", failed, err)
+				}
+				warm := dials.Swap(0)
+				if failed, err := sessions(client, 3, 30*time.Second, 4<<20); failed != 0 {
+					t.Fatalf("4 MiB: %d of 3 sessions failed: %v", failed, err)
+				}
+				if reuse {
+					if cold != 2 || warm != 0 {
+						t.Fatalf("max-connections=2: cold burst opened %d connections, warm %d; want 2 and 0", cold, warm)
+					}
+				} else if cold < 50 {
+					t.Fatalf("without reuse-settings: cold burst opened %d connections, want one for each of 50 sessions", cold)
+				}
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			srv := httptest.NewUnstartedServer(handler)
-			srv.EnableHTTP2 = true
-			srv.StartTLS()
-			t.Cleanup(srv.Close)
-			addr := srv.Listener.Addr().String()
+		}
+	}
+}
 
-			var dials atomic.Int64
-			makeTransport := func() http.RoundTripper {
-				return NewTransport(func(ctx context.Context) (net.Conn, error) {
-					dials.Add(1)
-					time.Sleep(20 * time.Millisecond)
-					return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-				}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
-					tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
-					return tc, tc.HandshakeContext(ctx)
-				}, nil, nil, 0, 0, "", nil)
-			}
-			client, err := NewClient(&Config{
-				Host:        "example.com",
-				Path:        "/xhttp",
-				Mode:        mode,
-				ReuseConfig: &ReuseConfig{MaxConnections: "1"},
-			}, makeTransport, nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { client.Close() })
+// Загрузки, оборванные посреди передачи, не ломают пул: новые сессии идут
+// по тем же соединениям, горутины не остаются.
+func TestCoalesceDialsAborts(t *testing.T) {
+	leakCheck(t)
+	client, dials := standClient(t, standServer(t, "stream-up", 0), "stream-up", &ReuseConfig{MaxConnections: "2"})
 
-			const sessions = 30
-			var wg sync.WaitGroup
-			errs := make(chan error, sessions)
-			for i := 0; i < sessions; i++ {
-				wg.Add(1)
-				go func(i int) {
-					defer wg.Done()
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					conn, err := client.Dial(ctx)
-					if err != nil {
-						errs <- fmt.Errorf("session %d dial: %w", i, err)
-						return
-					}
-					defer conn.Close()
-					conn.SetDeadline(time.Now().Add(10 * time.Second))
-					msg := bytes.Repeat([]byte(fmt.Sprintf("session-%02d;", i)), 200)
-					if _, err := conn.Write(msg); err != nil {
-						errs <- fmt.Errorf("session %d write: %w", i, err)
-						return
-					}
-					got := make([]byte, len(msg))
-					if _, err := io.ReadFull(conn, got); err != nil {
-						errs <- fmt.Errorf("session %d read: %w", i, err)
-						return
-					}
-					if !bytes.Equal(got, msg) {
-						errs <- fmt.Errorf("session %d: echo mismatch", i)
-					}
-				}(i)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := client.Dial(ctx)
+			if err != nil {
+				return
 			}
-			wg.Wait()
-			close(errs)
-			for err := range errs {
-				t.Error(err)
-			}
-			if got := dials.Load(); got != 1 {
-				t.Fatalf("%d sessions in %s with max-connections=1 made %d dials, want 1", sessions, mode, got)
-			}
-		})
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			go conn.Write(make([]byte, 8<<20))
+			io.CopyN(io.Discard, conn, 256<<10)
+			conn.Close()
+		}()
+	}
+	wg.Wait()
+	if failed, err := sessions(client, 20, 10*time.Second, 256<<10); failed != 0 {
+		t.Fatalf("after aborts: %d of 20 sessions failed: %v", failed, err)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("%d connections, want 2", got)
 	}
 }

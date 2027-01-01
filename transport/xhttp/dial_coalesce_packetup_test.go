@@ -3,12 +3,10 @@ package xhttp
 import (
 	"bytes"
 	"io"
-	"net"
 	"testing"
 	"time"
 
 	"github.com/metacubex/http"
-	"github.com/metacubex/http/httptest"
 )
 
 // Тело packet-up перематывается: GetBody отдаёт те же байты сколько угодно
@@ -58,24 +56,9 @@ func TestCoalesceDialsPacketUpGetBody(t *testing.T) {
 // повторяет. Сессии проходят все, а не висят до тайм-аута.
 func TestCoalesceDialsPacketUpLowStreamLimit(t *testing.T) {
 	leakCheck(t)
-	handler, err := NewServerHandler(ServerOption{
-		Config: Config{Path: "/xhttp", Mode: "packet-up"},
-		ConnHandler: func(conn net.Conn) {
-			defer conn.Close()
-			io.Copy(conn, conn)
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewUnstartedServer(handler)
-	srv.EnableHTTP2 = true
-	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 8}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
+	addr := standServer(t, "packet-up", 8)
 	for round := 0; round < 3; round++ {
-		client := standClient(t, srv.Listener.Addr().String(), "packet-up", &ReuseConfig{MaxConnections: "1"}, nil)
+		client, _ := standClient(t, addr, "packet-up", &ReuseConfig{MaxConnections: "1"})
 		if failed, err := sessions(client, 80, 10*time.Second, 4<<10); failed != 0 {
 			t.Fatalf("round %d: %d of 80 sessions failed: %v", round, failed, err)
 		}
