@@ -49,7 +49,7 @@ const (
 	// Firefox шлёт PING по таймеру. Раньше — только если сервер firefoxPatience
 	// не отвечает на запрос.
 	firefoxPing     = 58 * time.Second
-	firefoxIdle     = 170 * time.Second // столько он держит соединение без запросов
+	FirefoxIdle     = 170 * time.Second // столько он держит соединение без запросов
 	firefoxPatience = 5 * time.Second
 
 	minFirstPadding   = 190
