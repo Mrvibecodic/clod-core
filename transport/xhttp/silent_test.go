@@ -15,6 +15,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/metacubex/mihomo/transport/gun"
+
 	"github.com/metacubex/http"
 	"golang.org/x/net/http2"
 )
@@ -179,5 +181,32 @@ func TestPingsByTimerDoNotMoveSessions(t *testing.T) {
 		http2.NewFramer(conn, nil).WriteData(1, true, []byte("body"))
 		time.Sleep(25 * time.Second)
 		conn.Close()
+	})
+}
+
+// Сколько соединение живёт без запросов: Firefox закрывает его раньше сервера.
+func TestIdleConnectionIsClosedAsInFirefox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for browser, want := range map[string]bool{"chrome": false, "firefox": true} {
+			var conn *quietConn
+			tr := NewTransport(func(context.Context) (net.Conn, error) {
+				near, far := net.Pipe()
+				go new(http2.Server).ServeConn(far, &http2.ServeConnOpts{Handler: stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {})})
+				conn = newQuietConn(near)
+				return conn, nil
+			}, func(_ context.Context, conn net.Conn, _ bool) (net.Conn, error) { return conn, nil }, nil, []string{"h2"}, 0, 0, browser, func() {}).(*http.Transport)
+			req, _ := http.NewRequest("GET", "https://example.com/", nil)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			time.Sleep(gun.FirefoxIdle + time.Second)
+			if got := conn.closed.Load(); got != want {
+				t.Errorf("%s: closed %v, want %v", browser, got, want)
+			}
+			tr.CloseIdleConnections()
+			time.Sleep(time.Second)
+		}
 	})
 }

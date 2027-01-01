@@ -371,7 +371,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		},
 	})
 	if browser == tlsC.Firefox && gunCfg.PingInterval == 0 {
-		wrap.transport.IdleConnTimeout = firefoxIdle
+		wrap.transport.IdleConnTimeout = FirefoxIdle
 	}
 
 	wrap.ctx, wrap.cancel = context.WithCancel(context.Background())

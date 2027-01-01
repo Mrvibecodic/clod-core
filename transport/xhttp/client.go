@@ -225,6 +225,10 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 	if h2ReceiveWindow == 0 {
 		h2ReceiveWindow = gun.DefaultWindow(browser)
 	}
+	idleTimeout := ConnIdleTimeout
+	if browser == tlsC.Firefox && byConn {
+		idleTimeout = gun.FirefoxIdle
+	}
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
 	// Note that this usage is only applicable to our own net/http fork.
@@ -252,7 +256,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			}
 			return gun.NewWindowConn(wrapped, h2MaxReceiveBufferPerStream, browser, onSilent), nil
 		},
-		IdleConnTimeout: ConnIdleTimeout,
+		IdleConnTimeout: idleTimeout,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxReceiveBufferPerStream: h2ReceiveWindow,

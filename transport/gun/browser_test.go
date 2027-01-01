@@ -623,7 +623,7 @@ func TestIdleConnectionIsClosedAsInFirefox(t *testing.T) {
 			}
 			echo(t, conn)
 			conn.Close()
-			time.Sleep(firefoxIdle + time.Second)
+			time.Sleep(FirefoxIdle + time.Second)
 			if got := raw.closed.Load(); got != want {
 				t.Fatalf("%s: closed %v, want %v", browser, got, want)
 			}
