@@ -113,13 +113,6 @@ func (c *Client) closeWhenIdle(entry *reuseEntry, step, grace time.Duration) {
 	entry.close()
 }
 
-// CloseRetired closes the connections the client has set aside, whatever
-// sessions they still carry. Closing the client does it as well; this is for
-// when the client goes on.
-func (c *Client) CloseRetired() {
-	c.aside.Close((*reuseEntry).close)
-}
-
 // Pooled reports whether the client keeps a pool of connections for its
 // sessions.
 func (c *Client) Pooled() bool {
