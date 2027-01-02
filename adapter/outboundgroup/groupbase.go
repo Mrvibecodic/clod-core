@@ -520,7 +520,7 @@ func (gb *GroupBase) onDeadNodeDialed(p C.Proxy, testUrl string, fn func()) {
 		}
 		gb.reviveMux.Lock()
 		defer gb.reviveMux.Unlock()
-		wait := gb.reviveWait
+		var wait time.Duration
 		switch {
 		case p.AliveForTestUrl(testUrl):
 			gb.reviveWait, wait = reviveFirstWait, reviveFirstWait
