@@ -1,91 +1,60 @@
-<h1 align="center">
-  <img src="Meta.png" alt="Meta Kennel" width="200">
-  <br>Meta Kernel<br>
-</h1>
-
-<h3 align="center">Another Mihomo Kernel.</h3>
+<h1 align="center">Clod Core</h1>
 
 <p align="center">
-  <a href="https://goreportcard.com/report/github.com/MetaCubeX/mihomo">
-    <img src="https://goreportcard.com/badge/github.com/MetaCubeX/mihomo?style=flat-square">
-  </a>
-  <img src="https://img.shields.io/github/go-mod/go-version/MetaCubeX/mihomo/Alpha?style=flat-square">
-  <a href="https://github.com/MetaCubeX/mihomo/releases">
-    <img src="https://img.shields.io/github/release/MetaCubeX/mihomo/all.svg?style=flat-square">
-  </a>
-  <a href="https://github.com/MetaCubeX/mihomo">
-    <img src="https://img.shields.io/badge/release-Meta-00b4f0?style=flat-square">
-  </a>
+  Ядро клиентов Clod Clash — форк стабильного <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> от MetaCubeX.
+  <br>
+  The core of the Clod Clash clients, a fork of stable Mihomo by MetaCubeX.
 </p>
 
-## Features
+<p align="center">
+  <a href="https://github.com/Mrvibecodic/clod-clash">Клиент для Windows, macOS и Linux</a> ·
+  <a href="https://github.com/Mrvibecodic/clod-clash-android">Клиент для Android</a> ·
+  <a href="https://t.me/+8BJQXYXYLqM4YWYy">Чат</a>
+</p>
 
-- Local HTTP/HTTPS/SOCKS server with authentication support
-- VMess, VLESS, Shadowsocks, Trojan, Snell, TUIC, Hysteria protocol support
-- Built-in DNS server that aims to minimize DNS pollution attack impact, supports DoH/DoT upstream and fake IP.
-- Rules based off domains, GEOIP, IPCIDR or Process to forward packets to different nodes
-- Remote groups allow users to implement powerful rules. Supports automatic fallback, load balancing or auto select node
-  based off latency
-- Remote providers, allowing users to get node lists remotely instead of hard-coding in config
-- Netfilter TCP redirecting. Deploy Mihomo on your Internet gateway with `iptables`.
-- Comprehensive HTTP RESTful API controller
+## Что это
 
-## Dashboard
+За основу взят стабильный выпуск Mihomo, поверх него — наши правки. Конфиги, протоколы,
+правила и API — те же, что у Mihomo, его
+[документация](https://wiki.metacubex.one/) и
+[пример конфига](https://github.com/MetaCubeX/mihomo/blob/Alpha/docs/config.yaml) подходят и здесь.
 
-A web dashboard with first-class support for this project has been created; it can be checked out at [metacubexd](https://github.com/MetaCubeX/metacubexd).
+Ядро уже встроено в клиенты, отдельно его ставить не нужно.
 
-## Configration example
+## Чем отличается от Mihomo
 
-Configuration example is located at [/docs/config.yaml](https://github.com/MetaCubeX/mihomo/blob/Alpha/docs/config.yaml).
+- **Серверы не «мигают» мёртвыми.** Случайный сбой проверки перепроверяется, пропажа своей сети не
+  считается поломкой серверов.
+- **Автовыбор быстрее уходит с замолчавшего сервера** и предпочитает стабильные серверы нестабильным.
+- **gRPC, XHTTP и Hysteria2 не застревают** на зависшем или медленном соединении.
+- **Свежие TLS-отпечатки** браузеров.
+- **Меньше памяти и быстрее запуск** с правилами по спискам сайтов.
+- **Проверка задержки запросом GET** — по желанию провайдера, настраивается в шаблоне подписки.
+- **Android:** ядро спокойно переживает сон телефона и смену сети.
 
-## Docs
+Подробнее — в документации клиентов: [ПК](https://mrvibecodic.github.io/clod-clash/ru/docs/provider/core/) ·
+[Android](https://mrvibecodic.github.io/clod-clash-android/ru/docs/provider/core).
 
-Documentation can be found in [mihomo Docs](https://wiki.metacubex.one/).
+## Ветки и выпуски
 
-## For development
+- `main` — ядро для ПК. Выпуски `core-v<версия Mihomo>-clod.<номер>` лежат в
+  [Releases](https://github.com/Mrvibecodic/clod-core/releases).
+- `android` — ядро для Android, собирается вместе с приложением.
 
-Requirements:
-[Go 1.20 or newer](https://go.dev/dl/)
+## Сборка
 
-Build mihomo:
-
-```shell
-git clone https://github.com/MetaCubeX/mihomo.git
-cd mihomo && go mod download
-go build
-```
-
-Set go proxy if a connection to GitHub is not possible:
-
-```shell
-go env -w GOPROXY=https://goproxy.io,direct
-```
-
-Build with gvisor tun stack:
+Нужен Go 1.26.
 
 ```shell
+git clone https://github.com/Mrvibecodic/clod-core.git
+cd clod-core
 go build -tags with_gvisor
 ```
 
-### IPTABLES configuration
+## Основа и благодарности
 
-Work on Linux OS which supported `iptables`
-
-```yaml
-# Enable the TPROXY listener
-tproxy-port: 9898
-
-iptables:
-  enable: true # default is false
-  inbound-interface: eth0 # detect the inbound interface, default is 'lo'
-```
-
-## Debugging
-
-Check [wiki](https://wiki.metacubex.one/api/#debug) to get an instruction on using debug
-API.
-
-## Credits
+Clod Core существует благодаря [Mihomo](https://github.com/MetaCubeX/mihomo) и его авторам, история
+их работы сохранена в этом репозитории. Mihomo, в свою очередь, благодарит:
 
 - [Dreamacro/clash](https://github.com/Dreamacro/clash)
 - [SagerNet/sing-box](https://github.com/SagerNet/sing-box)
@@ -94,8 +63,8 @@ API.
 - [WireGuard/wireguard-go](https://github.com/WireGuard/wireguard-go)
 - [yaling888/clash-plus-pro](https://github.com/yaling888/clash)
 
-## License
+## Лицензия
 
-This software is released under the GPL-3.0 license.
+GPL-3.0, как и у Mihomo, — см. [LICENSE](LICENSE). Условие авторов Mihomo:
 
-**In addition, any downstream projects not affiliated with `MetaCubeX` shall not contain the word `mihomo` in their names.**
+> In addition, any downstream projects not affiliated with `MetaCubeX` shall not contain the word `mihomo` in their names.
